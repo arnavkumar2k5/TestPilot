@@ -222,10 +222,10 @@ def validate_heading_selector_evidence(
     heading_items: list[HeadingInfo],
     page_headings: list[str],
     current_page_url: str,
-) -> tuple[str | None, str | None, str | None]:
+) -> tuple[str | None, str | None, str | None, StepErrorCategory | None]:
     """Validate that a heading selector matches structured explicit_dom evidence on current_page_url.
 
-    Returns (verified_tag, resolved_heading_text, block_reason).
+    Returns (verified_tag, resolved_heading_text, block_reason, error_category).
     """
     requested_tag = extract_heading_selector_tag(selector)
     has_text_match = _HAS_TEXT_RE.search(selector or "")
@@ -234,24 +234,31 @@ def validate_heading_selector_evidence(
 
     if not target_text:
         if not requested_tag:
-            return None, None, f"Heading selector '{selector}' has neither explicit heading text nor tag level."
+            return (
+                None,
+                None,
+                f"Heading selector '{selector}' has neither explicit heading text nor tag level.",
+                "missing_evidence",
+            )
         explicit_by_tag = [
             h
             for h in heading_items
             if h.tag == requested_tag and h.tag_evidence == "explicit_dom"
         ]
         if len(explicit_by_tag) == 1:
-            return requested_tag, explicit_by_tag[0].text, None
+            return requested_tag, explicit_by_tag[0].text, None, None
         if len(explicit_by_tag) > 1:
             return (
                 None,
                 None,
                 f"Generic heading selector '{selector}' matches multiple <{requested_tag}> headings on '{current_page_url}'.",
+                "ambiguous_element",
             )
         return (
             None,
             None,
             f"Heading selector '{selector}' lacks explicit_dom <{requested_tag}> evidence on '{current_page_url}'.",
+            "unverified_expectation",
         )
 
     target_lower = target_text.lower()
@@ -283,12 +290,14 @@ def validate_heading_selector_evidence(
                 None,
                 None,
                 f"Conflicting heading tag evidence for '{target_text}' on '{current_page_url}' ([{', '.join(distinct_tags)}]); downgraded to manual review.",
+                "ambiguous_element",
             )
         if any(h.tag_evidence == "unknown" for h in matching_items) and len(matching_items) > 1:
             return (
                 None,
                 None,
                 f"Conflicting/uncertain heading evidence for '{target_text}' on '{current_page_url}'; downgraded to manual review.",
+                "ambiguous_element",
             )
 
     if not matching_items:
@@ -302,22 +311,32 @@ def validate_heading_selector_evidence(
                     None,
                     None,
                     f"Heading '{target_text}' on '{current_page_url}' lacks explicit_dom tag provenance; cannot verify '{selector}' (<{requested_tag}>) deterministically.",
+                    "unverified_expectation",
                 )
             return (
                 None,
                 None,
                 f"Heading '{target_text}' was not found in structured exploration evidence for '{current_page_url}'.",
+                "missing_evidence",
             )
         # Non-tagged heading selector: still verify unique presence on current_page_url.
         text_matches = [
             h for h in page_headings if target_lower == h.strip().lower() or target_lower in h.strip().lower()
         ]
         if len(text_matches) == 1:
-            return None, text_matches[0], None
+            return None, text_matches[0], None, None
+        if not text_matches:
+            return (
+                None,
+                None,
+                f"Heading '{target_text}' was not found in exploration evidence on '{current_page_url}'.",
+                "missing_evidence",
+            )
         return (
             None,
             None,
-            f"Heading '{target_text}' is missing or ambiguous on '{current_page_url}'.",
+            f"Heading '{target_text}' matched multiple headings on '{current_page_url}'; ambiguous target blocked.",
+            "ambiguous_element",
         )
 
     if requested_tag:
@@ -330,6 +349,7 @@ def validate_heading_selector_evidence(
                 None,
                 None,
                 f"Heading '{target_text}' on '{current_page_url}' has unverified tag evidence [{', '.join(raw_tags)}]; cannot verify '{selector}' (<{requested_tag}>) deterministically.",
+                "unverified_expectation",
             )
         exact_tag_matches = [h for h in explicit_matching if h.tag == requested_tag]
         if not exact_tag_matches:
@@ -338,22 +358,25 @@ def validate_heading_selector_evidence(
                 None,
                 None,
                 f"Heading selector '{selector}' specifies <{requested_tag}>, which contradicts explicit_dom heading tag <{', '.join(observed_tags)}> for '{target_text}' on '{current_page_url}'.",
+                "unverified_expectation",
             )
         if len(exact_tag_matches) > 1:
             return (
                 None,
                 None,
                 f"Heading selector '{selector}' matches multiple explicit_dom <{requested_tag}> headings for '{target_text}' on '{current_page_url}'.",
+                "ambiguous_element",
             )
-        return requested_tag, exact_tag_matches[0].text, None
+        return requested_tag, exact_tag_matches[0].text, None, None
 
     if len(matching_items) > 1:
         return (
             None,
             None,
             f"Heading '{target_text}' matched multiple headings on '{current_page_url}'; ambiguous target blocked.",
+            "ambiguous_element",
         )
-    return matching_items[0].tag if matching_items[0].tag_evidence == "explicit_dom" else None, matching_items[0].text, None
+    return matching_items[0].tag if matching_items[0].tag_evidence == "explicit_dom" else None, matching_items[0].text, None, None
 
 
 def validate_field_attribute_evidence(
@@ -1407,7 +1430,7 @@ def compile_test_case_steps(
                         instruction=instruction,
                         action="blocked_ambiguous",
                         block_reason="No grounded heading locator hint available.",
-                        error_category="ambiguous_element",
+                        error_category="missing_evidence",
                     )
                 )
                 continue
@@ -1461,8 +1484,9 @@ def compile_test_case_steps(
             verified_tags: list[str | None] = []
             resolved_texts: list[str] = []
             heading_block_reason: str | None = None
+            heading_error_category: StepErrorCategory | None = None
             for sel, exp_txt in zip(targets, texts):
-                v_tag, v_text, h_err = validate_heading_selector_evidence(
+                v_tag, v_text, h_err, h_cat = validate_heading_selector_evidence(
                     sel,
                     expected_text=exp_txt or None,
                     heading_items=page_heading_items,
@@ -1471,6 +1495,7 @@ def compile_test_case_steps(
                 )
                 if h_err:
                     heading_block_reason = h_err
+                    heading_error_category = h_cat
                     break
                 verified_tags.append(v_tag)
                 resolved_texts.append(v_text or exp_txt or "")
@@ -1484,7 +1509,7 @@ def compile_test_case_steps(
                         target=targets[0],
                         extra_targets=targets[1:],
                         block_reason=heading_block_reason,
-                        error_category="ambiguous_element",
+                        error_category=heading_error_category or "ambiguous_element",
                     )
                 )
                 continue

@@ -715,6 +715,7 @@ class PersistenceRepository:
             self.session.add(exec_row)
             self.session.flush()
 
+        seen_evidence_test_ids: set[str] = set()
         for case_idx, tc_res in enumerate(summary.results):
             steps_to_write = list(tc_res.step_results)
             if not steps_to_write:
@@ -768,53 +769,57 @@ class PersistenceRepository:
                     )
                 )
 
-            if tc_res.screenshot_path:
-                shot_path = Path(tc_res.screenshot_path)
-                file_size: int | None = None
-                if shot_path.is_file():
-                    try:
-                        file_size = shot_path.stat().st_size
-                    except OSError:
-                        file_size = None
-                self.session.add(
-                    EvidenceRecord(
-                        project_id=exp_row.project_id,
-                        exploration_record_id=exp_row.id,
-                        execution_record_id=exec_row.id,
-                        test_id=tc_res.test_id,
-                        evidence_type="failure_screenshot",
-                        provenance="runtime_artifact",
-                        page_url=tc_res.page_url,
-                        artifact_path=tc_res.screenshot_path,
-                        mime_type="image/png",
-                        file_size_bytes=file_size,
-                        metadata_payload={
-                            "status": tc_res.status,
-                            "failure_origin": tc_res.failure_origin,
-                            "failure_classification": tc_res.failure_classification,
-                            "error_details": tc_res.error_details,
-                        },
+            if tc_res.test_id not in seen_evidence_test_ids:
+                seen_evidence_test_ids.add(tc_res.test_id)
+                base_metadata: dict[str, Any] = {
+                    "status": tc_res.status,
+                    "verification_status": tc_res.verification_status,
+                    "failure_origin": tc_res.failure_origin,
+                    "failure_classification": tc_res.failure_classification,
+                    "error_details": tc_res.error_details,
+                    "executed": tc_res.executed,
+                    "completed": tc_res.completed,
+                    "executed_assertions": tc_res.executed_assertions,
+                }
+                if tc_res.screenshot_error:
+                    base_metadata["screenshot_error"] = tc_res.screenshot_error
+
+                if tc_res.screenshot_path:
+                    shot_path = Path(tc_res.screenshot_path)
+                    file_size: int | None = None
+                    if shot_path.is_file():
+                        try:
+                            file_size = shot_path.stat().st_size
+                        except OSError:
+                            file_size = None
+                    self.session.add(
+                        EvidenceRecord(
+                            project_id=exp_row.project_id,
+                            exploration_record_id=exp_row.id,
+                            execution_record_id=exec_row.id,
+                            test_id=tc_res.test_id,
+                            evidence_type="failure_screenshot",
+                            provenance="runtime_artifact",
+                            page_url=tc_res.page_url,
+                            artifact_path=tc_res.screenshot_path,
+                            mime_type="image/png",
+                            file_size_bytes=file_size,
+                            metadata_payload=base_metadata,
+                        )
                     )
-                )
-            elif tc_res.status in {"failed", "blocked", "error"}:
-                self.session.add(
-                    EvidenceRecord(
-                        project_id=exp_row.project_id,
-                        exploration_record_id=exp_row.id,
-                        execution_record_id=exec_row.id,
-                        test_id=tc_res.test_id,
-                        evidence_type="execution_outcome",
-                        provenance="runtime_artifact",
-                        page_url=tc_res.page_url,
-                        metadata_payload={
-                            "status": tc_res.status,
-                            "verification_status": tc_res.verification_status,
-                            "failure_origin": tc_res.failure_origin,
-                            "failure_classification": tc_res.failure_classification,
-                            "error_details": tc_res.error_details,
-                        },
+                else:
+                    self.session.add(
+                        EvidenceRecord(
+                            project_id=exp_row.project_id,
+                            exploration_record_id=exp_row.id,
+                            execution_record_id=exec_row.id,
+                            test_id=tc_res.test_id,
+                            evidence_type="execution_outcome",
+                            provenance="runtime_artifact",
+                            page_url=tc_res.page_url,
+                            metadata_payload=base_metadata,
+                        )
                     )
-                )
 
         if plan_row is not None:
             completed_statuses = {
@@ -931,6 +936,13 @@ class PersistenceRepository:
         if row is None:
             raise RecordNotFoundError(f"Execution '{identifier}' was not found.")
 
+        evidence_screenshot_errors: dict[str, str] = {}
+        for ev in getattr(row, "evidence_items", []) or []:
+            meta = ev.metadata_payload if isinstance(ev.metadata_payload, dict) else {}
+            err = meta.get("screenshot_error")
+            if isinstance(err, str) and err and ev.test_id not in evidence_screenshot_errors:
+                evidence_screenshot_errors[ev.test_id] = err
+
         grouped: dict[tuple[int, str], list[TestStepResultRecord]] = {}
         for step_row in sorted(row.step_results, key=lambda s: (s.case_order, s.step_number)):
             grouped.setdefault((step_row.case_order, step_row.test_id), []).append(step_row)
@@ -971,6 +983,7 @@ class PersistenceRepository:
                     actual_summary=head.actual_summary,
                     expected_summary=head.expected_summary,
                     screenshot_path=head.screenshot_path,
+                    screenshot_error=evidence_screenshot_errors.get(head.test_id),
                     error_details=head.test_error_details,
                     failure_origin=head.failure_origin,  # type: ignore[arg-type]
                     failure_classification=head.failure_classification,  # type: ignore[arg-type]

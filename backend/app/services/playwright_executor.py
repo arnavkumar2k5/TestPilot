@@ -61,23 +61,34 @@ async def _capture_failure_screenshot(
     exploration_id: str,
     execution_id: str,
     test_id: str,
-) -> str | None:
+) -> tuple[str | None, str | None]:
+    """Capture a full-page diagnostic screenshot and return (path, error_message)."""
     if page is None:
-        return None
+        return None, "Screenshot capture skipped: browser page unavailable."
     try:
-        screenshot_dir = artifacts_dir / exploration_id / execution_id
+        validated_exp = validate_exploration_id(exploration_id)
+        validated_exec = validate_exploration_id(execution_id)
+        base_root = artifacts_dir.resolve()
+        screenshot_dir = (base_root / validated_exp / validated_exec).resolve()
+        if base_root != screenshot_dir and base_root not in screenshot_dir.parents:
+            raise ValueError("Resolved screenshot directory escaped artifacts root.")
         screenshot_dir.mkdir(parents=True, exist_ok=True)
         safe_name = f"{_sanitize_test_id_for_filename(test_id)}.png"
-        screenshot_file = screenshot_dir / safe_name
+        screenshot_file = (screenshot_dir / safe_name).resolve()
+        if screenshot_dir not in screenshot_file.parents:
+            raise ValueError("Resolved screenshot path escaped execution artifact directory.")
         await page.screenshot(path=str(screenshot_file), full_page=True)
-        return str(screenshot_file)
+        return str(screenshot_file), None
     except Exception as exc:
+        err_msg = f"Screenshot capture failed ({type(exc).__name__}): {str(exc)[:300]}".strip()
         logger.warning(
-            "Failed to capture failure screenshot for test_id=%s: %s",
+            "Failed to capture diagnostic screenshot for test_id=%s execution_id=%s: %s (%s)",
             test_id,
+            execution_id,
             type(exc).__name__,
+            str(exc)[:200],
         )
-        return None
+        return None, err_msg
 
 
 def _is_selector_or_runtime_error(exc: PlaywrightError) -> bool:
@@ -1071,7 +1082,9 @@ async def _run_playwright_queue(
                     tc_status: ExecutionStatus = "passed"
                     failure_origin: FailureOrigin = "none"
                     screenshot_path: str | None = None
+                    screenshot_error: str | None = None
                     error_details: str | None = None
+                    has_loaded_page = False
                     compiled_by_num = {s.step_number: s for s in compiled_steps}
                     required_assertions = _extract_required_assertions(
                         tc,
@@ -1103,6 +1116,8 @@ async def _run_playwright_queue(
                                 inspected_urls=inspected_urls,
                                 exploration_root_url=exploration_root_url,
                             )
+                            if init_outcome.status in {"passed", "failed"}:
+                                has_loaded_page = True
                             if init_outcome.status != "passed":
                                 step_results.append(init_outcome)
                                 if init_outcome.error_category == "automation_error" or init_outcome.status == "error":
@@ -1134,6 +1149,8 @@ async def _run_playwright_queue(
                                     exploration_root_url=exploration_root_url,
                                 )
                                 step_results.append(outcome)
+                                if step.action in {"navigate", "navigate_link"} and outcome.status in {"passed", "failed"}:
+                                    has_loaded_page = True
                                 if outcome.status in {"blocked", "failed", "error"}:
                                     if outcome.status == "blocked":
                                         tc_status = "blocked"
@@ -1187,8 +1204,8 @@ async def _run_playwright_queue(
                             failure_origin = "blocked_ambiguous"
                             error_details = f"Missing required assertion(s): {missing_desc}"
 
-                        if tc_status in {"failed", "error"}:
-                            screenshot_path = await _capture_failure_screenshot(
+                        if tc_status in {"failed", "error"} or (tc_status == "blocked" and has_loaded_page):
+                            screenshot_path, screenshot_error = await _capture_failure_screenshot(
                                 page,
                                 artifacts_dir=active_settings.execution_artifacts_dir,
                                 exploration_id=exploration_id,
@@ -1204,7 +1221,7 @@ async def _run_playwright_queue(
                             compiled_steps,
                             executed_results=step_results,
                         )
-                        screenshot_path = await _capture_failure_screenshot(
+                        screenshot_path, screenshot_error = await _capture_failure_screenshot(
                             page,
                             artifacts_dir=active_settings.execution_artifacts_dir,
                             exploration_id=exploration_id,
@@ -1255,6 +1272,7 @@ async def _run_playwright_queue(
                         actual_summary="; ".join(actual_parts)[:1000] if actual_parts else None,
                         expected_summary=tc.expected_result,
                         screenshot_path=screenshot_path,
+                        screenshot_error=screenshot_error,
                         error_details=error_details,
                         failure_origin=failure_origin,
                         failure_classification=_derive_failure_classification(

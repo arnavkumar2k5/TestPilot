@@ -611,6 +611,11 @@ class TestExecutionResult(BaseModel):
     actual_summary: str | None = Field(default=None, max_length=1000)
     expected_summary: str | None = Field(default=None, max_length=1000)
     screenshot_path: str | None = Field(default=None, max_length=500)
+    screenshot_error: str | None = Field(
+        default=None,
+        max_length=500,
+        description="Diagnostic error message if screenshot capture failed.",
+    )
     error_details: str | None = Field(default=None, max_length=1500)
     failure_origin: FailureOrigin = Field(default="none")
     failure_classification: FailureClassification = Field(default="none")
