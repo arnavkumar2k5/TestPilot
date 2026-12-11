@@ -299,6 +299,7 @@ class Phase44DatabasePersistenceTests(unittest.TestCase):
             exploration_store_dir=self._base / "explorations",
             test_plan_store_dir=self._base / "test_plans",
             execution_artifacts_dir=self._base / "executions",
+            playwright_dom_inspection_enabled=False,
         )
         self._run_alembic_upgrade()
         self.engine, self.session_factory = get_engine_and_sessionmaker(self.db_url)

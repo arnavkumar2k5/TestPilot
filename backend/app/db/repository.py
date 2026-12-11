@@ -129,6 +129,8 @@ def _exploration_provenance_stats(exploration: WebsiteExploration) -> dict[str, 
         for frm in page.forms:
             for fld in frm.fields:
                 counts[fld.name_evidence] = counts.get(fld.name_evidence, 0) + 1
+        for fld in getattr(page, "inputs", []) or []:
+            counts[fld.name_evidence] = counts.get(fld.name_evidence, 0) + 1
     return counts
 
 

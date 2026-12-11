@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from app.schemas.test import validate_public_http_url
 
 EvidenceProvenance = Literal["explicit_dom", "provider_reported", "inferred", "unknown"]
+DomInspectionStatus = Literal["not_run", "completed", "partial", "failed", "blocked", "skipped"]
 HeadingLevel = Literal["h1", "h2", "h3", "h4", "h5", "h6"]
 _VALID_HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 
@@ -490,8 +491,33 @@ class PageInfo(BaseModel):
         default_factory=list,
         description="Structured checkboxes with tag, order, checked state, and provenance when observed.",
     )
+    inputs: list[FieldInfo] = Field(
+        default_factory=list,
+        description="Standalone input/select/textarea controls observed on this page outside forms.",
+    )
     page_sections: list[str] = Field(
         default_factory=list, description="Page sections observed on this page."
+    )
+    dom_inspection_status: DomInspectionStatus = Field(
+        default="not_run",
+        description="Outcome of best-effort read-only Playwright DOM inspection for this page.",
+    )
+    dom_inspection_error: str | None = Field(
+        default=None,
+        description="Sanitized diagnostic error or block reason if DOM inspection did not complete.",
+    )
+    dom_blocked_requests_count: int = Field(
+        default=0,
+        ge=0,
+        description="Count of outgoing requests blocked by DOM inspector network policies.",
+    )
+    dom_blocked_resources: list[str] = Field(
+        default_factory=list,
+        description="Sanitized resource-type/reason descriptors for requests blocked during DOM inspection.",
+    )
+    dom_server_ip: str | None = Field(
+        default=None,
+        description="Verified remote IP returned by Playwright response.server_addr() during inspection.",
     )
 
     @field_validator("url", mode="before")
@@ -502,12 +528,12 @@ class PageInfo(BaseModel):
             raise ValueError("PageInfo.url must not be empty.")
         return cleaned
 
-    @field_validator("title", "description", "visible_text_summary", mode="before")
+    @field_validator("title", "description", "visible_text_summary", "dom_inspection_error", "dom_server_ip", mode="before")
     @classmethod
     def _clean_text(cls, value: object) -> str | None:
         return _clean_optional_text(value)
 
-    @field_validator("headings", "interactive_elements", "page_sections", mode="before")
+    @field_validator("headings", "interactive_elements", "page_sections", "dom_blocked_resources", mode="before")
     @classmethod
     def _clean_string_fields(cls, value: object) -> list[str]:
         return _clean_string_list(value)
@@ -517,10 +543,30 @@ class PageInfo(BaseModel):
     def _coerce_page_links(cls, value: object) -> list[Any]:
         return _coerce_link_items(value)
 
-    @field_validator("buttons", "forms", "heading_items", "checkbox_items", mode="before")
+    @field_validator("buttons", "forms", "heading_items", "checkbox_items", "inputs", mode="before")
     @classmethod
     def _default_page_objects(cls, value: object) -> list[Any]:
         return list(value) if isinstance(value, list) else []
+
+    @field_validator("dom_inspection_status", mode="before")
+    @classmethod
+    def _clean_dom_status(cls, value: object) -> str:
+        cleaned = (_clean_optional_text(value) or "not_run").lower().replace("-", "_").replace(" ", "_")
+        if cleaned in {"not_run", "completed", "partial", "failed", "blocked", "skipped"}:
+            return cleaned
+        return "not_run"
+
+    @field_validator("dom_blocked_requests_count", mode="before")
+    @classmethod
+    def _clean_blocked_count(cls, value: object) -> int:
+        if value is None:
+            return 0
+        if isinstance(value, bool):
+            return 0
+        try:
+            return max(int(value), 0)
+        except (TypeError, ValueError):
+            return 0
 
     @model_validator(mode="after")
     def _sync_heading_texts(self) -> PageInfo:

@@ -40,6 +40,7 @@ from app.schemas import (
     WebsiteExploration,
     WebsiteRequest,
 )
+from app.services.dom_inspector import inspect_exploration_dom
 from app.services.exploration_store import (
     ExplorationStore,
     ExplorationStoreError,
@@ -173,6 +174,10 @@ def create_app() -> FastAPI:
             exploration = await explore_website(
                 request.url,
                 request.scope,
+                settings=app_settings,
+            )
+            exploration = await inspect_exploration_dom(
+                exploration,
                 settings=app_settings,
             )
             if db is not None:

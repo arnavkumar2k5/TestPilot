@@ -27,6 +27,9 @@ DEFAULT_TEST_PLAN_STORE_DIR = BACKEND_DIR / "data" / "test_plans"
 DEFAULT_EXECUTION_ARTIFACTS_DIR = BACKEND_DIR / "data" / "executions"
 DEFAULT_PLAYWRIGHT_HEADLESS = True
 DEFAULT_PLAYWRIGHT_TIMEOUT_MS = 10000
+DEFAULT_PLAYWRIGHT_DOM_INSPECTION_ENABLED = True
+DEFAULT_DOM_INSPECTION_PAGE_TIMEOUT_MS = 8000
+DEFAULT_DOM_INSPECTION_TOTAL_TIMEOUT_SECONDS = 30.0
 DEFAULT_FRONTEND_URL = "http://localhost:3000"
 
 
@@ -62,6 +65,19 @@ class Settings(BaseModel):
         default=DEFAULT_PLAYWRIGHT_TIMEOUT_MS,
         ge=1000,
         le=60000,
+    )
+    playwright_dom_inspection_enabled: bool = Field(
+        default=DEFAULT_PLAYWRIGHT_DOM_INSPECTION_ENABLED
+    )
+    dom_inspection_page_timeout_ms: int = Field(
+        default=DEFAULT_DOM_INSPECTION_PAGE_TIMEOUT_MS,
+        ge=1000,
+        le=30000,
+    )
+    dom_inspection_total_timeout_seconds: float = Field(
+        default=DEFAULT_DOM_INSPECTION_TOTAL_TIMEOUT_SECONDS,
+        ge=2.0,
+        le=120.0,
     )
     database_url: str = Field(default="")
     database_echo: bool = Field(default=False)
@@ -144,7 +160,7 @@ class Settings(BaseModel):
             return defaults.get(info.field_name, DEFAULT_EXPLORATION_STORE_DIR)
         return Path(str(value).strip())
 
-    @field_validator("playwright_headless", mode="before")
+    @field_validator("playwright_headless", "playwright_dom_inspection_enabled", mode="before")
     @classmethod
     def _clean_playwright_headless(cls, value: object) -> bool:
         if isinstance(value, bool):
@@ -158,6 +174,20 @@ class Settings(BaseModel):
         if value is None or str(value).strip() == "":
             return DEFAULT_PLAYWRIGHT_TIMEOUT_MS
         return int(str(value).strip())
+
+    @field_validator("dom_inspection_page_timeout_ms", mode="before")
+    @classmethod
+    def _clean_dom_inspection_page_timeout_ms(cls, value: object) -> int:
+        if value is None or str(value).strip() == "":
+            return DEFAULT_DOM_INSPECTION_PAGE_TIMEOUT_MS
+        return int(str(value).strip())
+
+    @field_validator("dom_inspection_total_timeout_seconds", mode="before")
+    @classmethod
+    def _clean_dom_inspection_total_timeout_seconds(cls, value: object) -> float:
+        if value is None or str(value).strip() == "":
+            return DEFAULT_DOM_INSPECTION_TOTAL_TIMEOUT_SECONDS
+        return float(str(value).strip())
 
     @field_validator("frontend_url", mode="before")
     @classmethod
@@ -213,6 +243,18 @@ def get_settings() -> Settings:
         ),
         playwright_timeout_ms=os.getenv(
             "PLAYWRIGHT_TIMEOUT_MS", str(DEFAULT_PLAYWRIGHT_TIMEOUT_MS)
+        ),
+        playwright_dom_inspection_enabled=os.getenv(
+            "PLAYWRIGHT_DOM_INSPECTION_ENABLED",
+            str(DEFAULT_PLAYWRIGHT_DOM_INSPECTION_ENABLED),
+        ),
+        dom_inspection_page_timeout_ms=os.getenv(
+            "DOM_INSPECTION_PAGE_TIMEOUT_MS",
+            str(DEFAULT_DOM_INSPECTION_PAGE_TIMEOUT_MS),
+        ),
+        dom_inspection_total_timeout_seconds=os.getenv(
+            "DOM_INSPECTION_TOTAL_TIMEOUT_SECONDS",
+            str(DEFAULT_DOM_INSPECTION_TOTAL_TIMEOUT_SECONDS),
         ),
         database_url=os.getenv("DATABASE_URL", ""),
         database_echo=os.getenv("DATABASE_ECHO", "false"),

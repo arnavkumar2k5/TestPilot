@@ -669,6 +669,14 @@ def _collect_button_evidence_strings(btn: ButtonInfo, evidence_strings: list[str
             evidence_strings.append(val)
 
 
+def _collect_field_evidence_strings(field: FieldInfo, evidence_strings: list[str]) -> None:
+    for val in (field.tag, field.name, field.type, field.placeholder):
+        if val:
+            evidence_strings.append(val)
+    if field.required is True:
+        evidence_strings.append("required")
+
+
 def _collect_form_evidence_strings(form: FormInfo, evidence_strings: list[str], *, include_page_url: bool) -> None:
     vals: list[str | None] = [
         form.form_name,
@@ -683,11 +691,7 @@ def _collect_form_evidence_strings(form: FormInfo, evidence_strings: list[str], 
         if val:
             evidence_strings.append(val)
     for field in form.fields:
-        for val in (field.tag, field.name, field.type, field.placeholder):
-            if val:
-                evidence_strings.append(val)
-        if field.required is True:
-            evidence_strings.append("required")
+        _collect_field_evidence_strings(field, evidence_strings)
 
 
 def build_evidence_index(exploration: WebsiteExploration) -> tuple[dict[str, str], set[str], set[str]]:
@@ -738,6 +742,8 @@ def build_evidence_index(exploration: WebsiteExploration) -> tuple[dict[str, str
             _collect_button_evidence_strings(btn, evidence_strings)
         for form in page.forms:
             _collect_form_evidence_strings(form, evidence_strings, include_page_url=False)
+        for field in getattr(page, "inputs", []) or []:
+            _collect_field_evidence_strings(field, evidence_strings)
         for cb in page.checkbox_items:
             for val in (cb.label, cb.selector, cb.tag):
                 if val:
@@ -1211,7 +1217,8 @@ def _page_context(
     page_info = find_page_info(exploration, page_url)
     source_links = _source_page_links(exploration, source_page_url=page_url, page_info=page_info)
     fields: list[FieldInfo] = [
-        fld for frm in (page_info.forms if page_info else exploration.forms) for fld in frm.fields
+        *(getattr(page_info, "inputs", []) or [] if page_info else []),
+        *(fld for frm in (page_info.forms if page_info else exploration.forms) for fld in frm.fields),
     ]
     headings = list(page_info.headings) if page_info else []
     buttons: list[str] = []

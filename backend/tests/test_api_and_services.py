@@ -53,6 +53,7 @@ def _test_settings(
         exploration_store_dir=store_dir,
         test_plan_store_dir=store_dir / "test_plans",
         execution_artifacts_dir=store_dir / "executions",
+        playwright_dom_inspection_enabled=False,
         frontend_url="http://localhost:3000",
     )
 

@@ -514,6 +514,11 @@ def _compact_exploration_for_prompt(
                     )
                 )
 
+        if getattr(page, "inputs", None):
+            page_dict["inputs"] = [
+                fld.model_dump(exclude_none=True) for fld in page.inputs
+            ]
+
         if page.checkbox_items:
             page_dict["checkbox_items"] = [
                 cb.model_dump(exclude_none=True) for cb in page.checkbox_items
