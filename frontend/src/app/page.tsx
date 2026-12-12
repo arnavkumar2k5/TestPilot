@@ -1,3 +1,4 @@
+import { ExplorationWorkflow } from "@/components/exploration";
 import {
   ChecklistIcon,
   CompassIcon,
@@ -23,27 +24,9 @@ export default function OverviewPage() {
         title="Welcome to TestPilot AI"
         description="Explore public websites in read-only mode, verify DOM evidence, generate grounded test plans with Gemini, and run deterministic Playwright checks."
         badge={<Badge variant="accent">Workspace Ready</Badge>}
-        actions={
-          <div className="flex flex-col items-start gap-1 sm:items-end">
-            <Button
-              type="button"
-              variant="primary"
-              size="md"
-              disabled
-              leftIcon={<CompassIcon className="h-4 w-4" />}
-              aria-describedby="exploration-placeholder-note"
-            >
-              Start Website Exploration
-            </Button>
-            <span
-              id="exploration-placeholder-note"
-              className="text-[11px] text-slate-500"
-            >
-              Exploration workflow placeholder (next step)
-            </span>
-          </div>
-        }
       />
+
+      <ExplorationWorkflow />
 
       <Card className="border-indigo-200/80 bg-white">
         <CardContent className="flex flex-col gap-4 py-5 sm:flex-row sm:items-center sm:justify-between">
@@ -52,12 +35,12 @@ export default function OverviewPage() {
               <h2 className="text-sm font-semibold text-slate-900">
                 Verification Pipeline
               </h2>
-              <Badge variant="neutral">Step 2 Shell</Badge>
+              <Badge variant="neutral">Exploration Active</Badge>
             </div>
             <p className="max-w-2xl text-sm text-slate-600">
-              Submit a target URL to inspect live DOM elements safely, review grounded
-              test readiness classifications, and execute approved deterministic test
-              cases in Chromium.
+              Submit a target URL above to inspect live DOM elements safely. Grounded
+              test generation and deterministic Playwright execution will connect in
+              upcoming steps.
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
