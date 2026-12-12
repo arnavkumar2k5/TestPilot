@@ -4,6 +4,7 @@ import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 
 import { ExplorationResultCard } from "@/components/exploration/ExplorationResultCard";
 import { ExplorationEvidenceInspector } from "@/components/exploration/ExplorationEvidenceInspector";
+import { ExplorationTestGeneration } from "@/components/exploration/ExplorationTestGeneration";
 import { CompassIcon } from "@/components/layout/Icons";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -534,6 +535,7 @@ export function ExplorationWorkflow() {
         <>
           <ExplorationResultCard exploration={exploration} />
           <ExplorationEvidenceInspector exploration={exploration} />
+          <ExplorationTestGeneration exploration={exploration} />
         </>
       ) : null}
     </section>
