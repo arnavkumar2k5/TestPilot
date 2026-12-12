@@ -82,6 +82,9 @@ export function ExplorationTestCaseCard({
   const assumptions = testCase.assumptions ?? [];
   const verificationInstructions = testCase.verification_instructions?.trim();
   const manualReviewReason = testCase.manual_review_reason?.trim();
+  const isExecutionCandidate =
+    testCase.execution_readiness === "deterministic_executable" &&
+    testCase.manual_review_required === false;
   const hasTechnicalDetails =
     locatorHints.length > 0 ||
     referencedElements.length > 0 ||
@@ -156,6 +159,18 @@ export function ExplorationTestCaseCard({
 
         <section aria-label="Test status" className="space-y-2">
           <div className="flex flex-wrap gap-2">
+            <Badge
+              variant={isExecutionCandidate ? "success" : "danger"}
+              aria-label={
+                isExecutionCandidate
+                  ? "Execution candidate"
+                  : "Not eligible for execution"
+              }
+            >
+              {isExecutionCandidate
+                ? "Execution candidate"
+                : "Not eligible for execution"}
+            </Badge>
             <Badge variant={getReadinessVariant(testCase.execution_readiness)}>
               Readiness: {formatLabel(testCase.execution_readiness)}
             </Badge>
@@ -167,7 +182,9 @@ export function ExplorationTestCaseCard({
             ) : null}
           </div>
           <p className="text-xs text-slate-500">
-            Readiness describes execution requirements; it is not a test result.
+            A candidate is not guaranteed to execute. The backend confirms final
+            eligibility during execution, including inspected-page membership, page
+            URL safety, DNS resolution, and step safety. Readiness is not a test result.
           </p>
           {manualReviewReason ? (
             <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">
