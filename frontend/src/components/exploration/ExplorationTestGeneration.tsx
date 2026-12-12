@@ -11,6 +11,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/Card";
+import { ExplorationTestCaseCard } from "@/components/exploration/ExplorationTestCaseCard";
 import {
   generateTestsFromExploration,
   isApiError,
@@ -252,6 +253,7 @@ export function ExplorationTestGeneration({
     : scopeHintId;
   const isGenerating = generationState === "generating";
   const hasExplorationId = Boolean(exploration.exploration_id);
+  const generatedTestCases = testPlan?.test_cases ?? [];
 
   return (
     <section aria-label="Generate tests from exploration" className="space-y-4">
@@ -402,7 +404,7 @@ export function ExplorationTestGeneration({
                   Test cases
                 </dt>
                 <dd className="mt-1 text-lg font-semibold tabular-nums text-slate-900">
-                  {testPlan.test_cases.length}
+                  {generatedTestCases.length}
                 </dd>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
@@ -425,6 +427,29 @@ export function ExplorationTestGeneration({
             <p className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs leading-5 text-amber-900">
               {testPlan.disclaimer}
             </p>
+            {generatedTestCases.length > 0 ? (
+              <section aria-labelledby="generated-test-cases-heading" className="space-y-3">
+                <h3
+                  id="generated-test-cases-heading"
+                  className="text-sm font-semibold text-slate-900"
+                >
+                  Generated test cases
+                </h3>
+                {generatedTestCases.map((testCase) => (
+                  <ExplorationTestCaseCard
+                    key={testCase.test_id}
+                    testCase={testCase}
+                  />
+                ))}
+              </section>
+            ) : (
+              <p
+                role="status"
+                className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-sm text-slate-600"
+              >
+                No test cases were returned for this plan.
+              </p>
+            )}
           </CardContent>
         </Card>
       ) : null}
