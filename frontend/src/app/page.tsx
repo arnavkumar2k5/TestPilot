@@ -1,69 +1,149 @@
-import Image from "next/image";
+import {
+  ChecklistIcon,
+  CompassIcon,
+  FolderIcon,
+  PlayActivityIcon,
+} from "@/components/layout/Icons";
+import { PageHeader } from "@/components/layout/PageHeader";
+import { Badge } from "@/components/ui/Badge";
+import { Button } from "@/components/ui/Button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/Card";
 
-export default function Home() {
+export default function OverviewPage() {
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
+    <div className="space-y-6">
+      <PageHeader
+        breadcrumbs={[{ label: "Overview" }]}
+        title="Welcome to TestPilot AI"
+        description="Explore public websites in read-only mode, verify DOM evidence, generate grounded test plans with Gemini, and run deterministic Playwright checks."
+        badge={<Badge variant="accent">Workspace Ready</Badge>}
+        actions={
+          <div className="flex flex-col items-start gap-1 sm:items-end">
+            <Button
+              type="button"
+              variant="primary"
+              size="md"
+              disabled
+              leftIcon={<CompassIcon className="h-4 w-4" />}
+              aria-describedby="exploration-placeholder-note"
             >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
+              Start Website Exploration
+            </Button>
+            <span
+              id="exploration-placeholder-note"
+              className="text-[11px] text-slate-500"
             >
-              Learning
-            </a>{" "}
-            center.
-          </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
-      </main>
+              Exploration workflow placeholder (next step)
+            </span>
+          </div>
+        }
+      />
+
+      <Card className="border-indigo-200/80 bg-white">
+        <CardContent className="flex flex-col gap-4 py-5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-slate-900">
+                Verification Pipeline
+              </h2>
+              <Badge variant="neutral">Step 2 Shell</Badge>
+            </div>
+            <p className="max-w-2xl text-sm text-slate-600">
+              Submit a target URL to inspect live DOM elements safely, review grounded
+              test readiness classifications, and execute approved deterministic test
+              cases in Chromium.
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled
+              leftIcon={<ChecklistIcon className="h-4 w-4" />}
+            >
+              Select Tests to Run
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      <section aria-label="Workspace summaries" className="grid gap-5 md:grid-cols-3">
+        <Card>
+          <CardHeader>
+            <div>
+              <CardTitle>Projects</CardTitle>
+              <CardDescription>Tracked website origins</CardDescription>
+            </div>
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600">
+              <FolderIcon className="h-4 w-4" aria-hidden="true" />
+            </span>
+          </CardHeader>
+          <CardContent>
+            <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-4 py-6 text-center">
+              <p className="text-sm font-medium text-slate-700">
+                No projects loaded yet
+              </p>
+              <p className="mt-1 text-xs leading-5 text-slate-500">
+                Website origins appear automatically once an exploration or test plan
+                is saved to PostgreSQL.
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <div>
+              <CardTitle>Explorations</CardTitle>
+              <CardDescription>TinyFish &amp; DOM inspection snapshots</CardDescription>
+            </div>
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600">
+              <CompassIcon className="h-4 w-4" aria-hidden="true" />
+            </span>
+          </CardHeader>
+          <CardContent>
+            <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-4 py-6 text-center">
+              <p className="text-sm font-medium text-slate-700">
+                No explorations loaded yet
+              </p>
+              <p className="mt-1 text-xs leading-5 text-slate-500">
+                Inspected pages, verified DOM selectors, and provenance records will
+                be listed here.
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <div>
+              <CardTitle>Executions</CardTitle>
+              <CardDescription>Deterministic Playwright test runs</CardDescription>
+            </div>
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600">
+              <PlayActivityIcon className="h-4 w-4" aria-hidden="true" />
+            </span>
+          </CardHeader>
+          <CardContent>
+            <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-4 py-6 text-center">
+              <p className="text-sm font-medium text-slate-700">
+                No executions loaded yet
+              </p>
+              <p className="mt-1 text-xs leading-5 text-slate-500">
+                Step results, pass/fail outcomes, and failure evidence metadata will
+                appear after running tests.
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+      </section>
     </div>
   );
 }
