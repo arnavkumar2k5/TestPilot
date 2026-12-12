@@ -25,6 +25,7 @@ import type {
 import { MAX_SCOPE_LENGTH, normalizeScopeInput } from "@/lib/validation/url";
 
 type GenerationState = "idle" | "generating" | "success" | "error";
+const MAX_SELECTED_TESTS = 12;
 
 interface GenerationError {
   title: string;
@@ -129,6 +130,7 @@ export function ExplorationTestGeneration({
   const [generationState, setGenerationState] = useState<GenerationState>("idle");
   const [generationError, setGenerationError] = useState<GenerationError | null>(null);
   const [testPlan, setTestPlan] = useState<TestPlan | null>(null);
+  const [selectedTestIds, setSelectedTestIds] = useState<string[]>([]);
 
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
@@ -157,6 +159,7 @@ export function ExplorationTestGeneration({
     activeControllerRef.current = null;
     inFlightRef.current = false;
     setTestPlan(null);
+    setSelectedTestIds([]);
     setGenerationError(null);
     setScopeError(null);
     setGenerationState("idle");
@@ -169,6 +172,7 @@ export function ExplorationTestGeneration({
     }
 
     setTestPlan(null);
+    setSelectedTestIds([]);
     setGenerationError(null);
     setGenerationState("idle");
 
@@ -232,6 +236,7 @@ export function ExplorationTestGeneration({
         return;
       }
 
+      setSelectedTestIds([]);
       setTestPlan(response.test_plan);
       setGenerationState("success");
     } catch (error: unknown) {
@@ -254,6 +259,35 @@ export function ExplorationTestGeneration({
   const isGenerating = generationState === "generating";
   const hasExplorationId = Boolean(exploration.exploration_id);
   const generatedTestCases = testPlan?.test_cases ?? [];
+  const selectionLimitReached = selectedTestIds.length >= MAX_SELECTED_TESTS;
+
+  function handleSelectionChange(testId: string, selected: boolean): void {
+    setSelectedTestIds((currentSelection) => {
+      if (!selected) {
+        return currentSelection.filter((selectedId) => selectedId !== testId);
+      }
+
+      if (
+        currentSelection.includes(testId) ||
+        currentSelection.length >= MAX_SELECTED_TESTS
+      ) {
+        return currentSelection;
+      }
+
+      const selectedCase = generatedTestCases.find(
+        (testCase) => testCase.test_id === testId,
+      );
+      if (
+        !selectedCase ||
+        selectedCase.execution_readiness !== "deterministic_executable" ||
+        selectedCase.manual_review_required !== false
+      ) {
+        return currentSelection;
+      }
+
+      return [...currentSelection, testId];
+    });
+  }
 
   return (
     <section aria-label="Generate tests from exploration" className="space-y-4">
@@ -429,16 +463,39 @@ export function ExplorationTestGeneration({
             </p>
             {generatedTestCases.length > 0 ? (
               <section aria-labelledby="generated-test-cases-heading" className="space-y-3">
-                <h3
-                  id="generated-test-cases-heading"
-                  className="text-sm font-semibold text-slate-900"
-                >
-                  Generated test cases
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3
+                    id="generated-test-cases-heading"
+                    className="text-sm font-semibold text-slate-900"
+                  >
+                    Generated test cases
+                  </h3>
+                  <p
+                    className="text-xs font-medium text-slate-600"
+                    aria-live="polite"
+                  >
+                    {selectedTestIds.length} of {MAX_SELECTED_TESTS} tests selected
+                  </p>
+                </div>
+                <p className="text-xs text-slate-500">
+                  Only execution candidates can be selected. The backend performs
+                  additional eligibility checks; selection does not guarantee execution.
+                </p>
+                {selectionLimitReached ? (
+                  <p
+                    role="status"
+                    className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                  >
+                    Selection limit reached. Deselect a test to select another.
+                  </p>
+                ) : null}
                 {generatedTestCases.map((testCase) => (
                   <ExplorationTestCaseCard
                     key={testCase.test_id}
                     testCase={testCase}
+                    selected={selectedTestIds.includes(testCase.test_id)}
+                    onSelectionChange={handleSelectionChange}
+                    selectionDisabled={selectionLimitReached}
                   />
                 ))}
               </section>

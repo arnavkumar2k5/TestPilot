@@ -1,3 +1,5 @@
+import { useId } from "react";
+
 import { Badge, type BadgeVariant } from "@/components/ui/Badge";
 import {
   Card,
@@ -66,11 +68,18 @@ function StringList({ items }: { items: string[] }) {
 
 export interface ExplorationTestCaseCardProps {
   testCase: TestCase;
+  selected: boolean;
+  onSelectionChange: (testId: string, selected: boolean) => void;
+  selectionDisabled?: boolean;
 }
 
 export function ExplorationTestCaseCard({
   testCase,
+  selected,
+  onSelectionChange,
+  selectionDisabled = false,
 }: ExplorationTestCaseCardProps) {
+  const selectionId = useId();
   const title = testCase.title?.trim() ? testCase.title : testCase.name;
   const pageUrl = testCase.page_url?.trim()
     ? testCase.page_url
@@ -85,6 +94,8 @@ export function ExplorationTestCaseCard({
   const isExecutionCandidate =
     testCase.execution_readiness === "deterministic_executable" &&
     testCase.manual_review_required === false;
+  const isSelectionDisabled =
+    !isExecutionCandidate || (selectionDisabled && !selected);
   const hasTechnicalDetails =
     locatorHints.length > 0 ||
     referencedElements.length > 0 ||
@@ -102,11 +113,44 @@ export function ExplorationTestCaseCard({
             {title}
           </h3>
         </div>
-        <div className="flex shrink-0 flex-wrap gap-2">
-          <Badge variant="accent">{formatLabel(testCase.category)}</Badge>
-          <Badge variant={getPriorityVariant(testCase.priority)}>
-            {formatLabel(testCase.priority)}
-          </Badge>
+        <div className="flex w-full shrink-0 flex-col gap-2 sm:w-auto sm:items-end">
+          <div className="flex flex-wrap gap-2">
+            <Badge variant="accent">{formatLabel(testCase.category)}</Badge>
+            <Badge variant={getPriorityVariant(testCase.priority)}>
+              {formatLabel(testCase.priority)}
+            </Badge>
+          </div>
+          <label
+            htmlFor={selectionId}
+            className={`flex items-center gap-2 text-xs font-medium ${
+              isSelectionDisabled
+                ? "cursor-not-allowed text-slate-400"
+                : "cursor-pointer text-slate-700"
+            }`}
+          >
+            <input
+              id={selectionId}
+              type="checkbox"
+              checked={selected}
+              disabled={isSelectionDisabled}
+              onChange={(event) =>
+                onSelectionChange(testCase.test_id, event.target.checked)
+              }
+              aria-label={
+                isExecutionCandidate
+                  ? `${selected ? "Deselect" : "Select"} ${testCase.test_id} for future execution`
+                  : `${testCase.test_id} is not selectable for execution`
+              }
+              className="h-4 w-4 rounded border-slate-300 text-indigo-600 accent-indigo-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed"
+            />
+            <span>
+              {isExecutionCandidate
+                ? selected
+                  ? "Selected for future execution"
+                  : "Select for future execution"
+                : "Not selectable for execution"}
+            </span>
+          </label>
         </div>
       </CardHeader>
 
