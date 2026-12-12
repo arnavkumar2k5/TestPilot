@@ -642,3 +642,56 @@ class ExecutionSummary(BaseModel):
     event_loop_class: str | None = Field(default=None, max_length=120)
     total_duration_ms: float = Field(..., ge=0.0)
     results: list[TestExecutionResult] = Field(..., min_length=1)
+
+
+RegenerationMode = Literal["evidence_only", "gemini_assisted"]
+
+
+class RegenerateBlockedTestsRequest(BaseModel):
+    """Request payload for failure-safe regeneration of blocked or failed test cases."""
+
+    test_plan_id: str = Field(..., min_length=1, max_length=128)
+    exploration_id: str | None = Field(default=None, min_length=8, max_length=64)
+    execution_id: str | None = Field(default=None, min_length=8, max_length=64)
+    test_ids: list[str] | None = Field(default=None, min_length=1, max_length=12)
+    mode: RegenerationMode = Field(default="evidence_only")
+    regenerate_passed: bool = Field(default=False)
+
+    @field_validator("test_plan_id")
+    @classmethod
+    def validate_test_plan_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("test_plan_id must not be blank.")
+        return cleaned
+
+    @field_validator("exploration_id", "execution_id")
+    @classmethod
+    def validate_optional_ids(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("test_ids")
+    @classmethod
+    def validate_test_ids(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned = [item.strip() for item in value if item and item.strip()]
+        if not cleaned:
+            raise ValueError("test_ids must include at least one non-empty test ID when provided.")
+        return list(dict.fromkeys(cleaned))
+
+
+class RegenerateBlockedTestsResponse(BaseModel):
+    """Result of targeted, intent-preserving test-plan regeneration."""
+
+    test_plan_id: str
+    exploration_id: str
+    mode: RegenerationMode
+    targeted_test_ids: list[str]
+    regenerated_test_ids: list[str]
+    preserved_passed_test_ids: list[str]
+    unchanged_test_ids: list[str]
+    test_plan: TestPlan

@@ -8,7 +8,7 @@ import logging
 import re
 import time
 from types import SimpleNamespace
-from typing import Any, TypeVar, get_args
+from typing import Any, Literal, TypeVar, get_args
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -32,11 +32,15 @@ from app.services.step_grounding import (
     _BOILERPLATE_TOKENS,
     assess_deterministic_readiness as _assess_deterministic_readiness,
     build_evidence_index as _build_evidence_index,
+    build_page_evidence_index as _build_page_evidence_index,
     deduplicate_test_cases as _deduplicate_test_cases,
     extract_meaningful_tokens as _extract_meaningful_tokens,
     is_grounded_item as _is_grounded_item,
     is_vague_expected_result as _is_vague_expected_result,
     normalized_url_key as _normalized_url_key,
+    parse_role_heading_selector as _parse_role_heading_selector,
+    repair_test_case_from_explicit_dom as _repair_test_case_from_explicit_dom,
+    validate_regenerated_intent_preserved as _validate_regenerated_intent_preserved,
 )
 
 logger = logging.getLogger(__name__)
@@ -77,6 +81,7 @@ _EXPLORATION_SYSTEM_INSTRUCTION = (
     "STRICT HEADING & ELEMENT TAG RULES:\n"
     "   - HEADINGS: Page `<title>`, navbar/site banners, and form labels are NOT headings. ONLY emit a heading tag selector (`h1`..`h6`, e.g. `h3:has-text('Checkboxes')`) when `heading_items` on that page "
     "explicitly records that heading text with exact `tag` and `tag_evidence == 'explicit_dom'`. Do NOT assume headings are `h1` or `h2`. "
+    "You may ONLY emit `role=heading[name='...']` when `heading_items` on that page records `accessible_name_evidence == 'explicit_dom'` with matching exact `accessible_name` and NO tag level constraint is part of the test intent (never emit `role=heading:has-text(...)` or bare `role=heading`). "
     "   - INPUTS & NAMES: NEVER fabricate `input[name='...']` from placeholder text, field prose, or button labels; ONLY emit `[name='...']` when `FieldInfo` records that exact `name` with `name_evidence == 'explicit_dom'`, "
     "and ONLY assert `type`, `placeholder`, `required`, `disabled`, or element tag (`input`/`select`/`textarea`) when `*_evidence == 'explicit_dom'`. "
     "   - BUTTONS vs SUBMIT INPUTS: Inspect `ButtonInfo.tag` (`button` vs `input`) and `button_type`. NEVER guess `input[type='submit']` when a `<button>` control exists or when `tag_evidence != 'explicit_dom'`. NEVER confuse a button label with an input `[name]`. "
@@ -528,6 +533,8 @@ def _compact_exploration_for_prompt(
             page_dict["interactive_elements"] = page.interactive_elements
             seen_interactive.update(el.lower() for el in page.interactive_elements)
 
+        if getattr(page, "dom_inspection_status", None):
+            page_dict["dom_inspection_status"] = page.dom_inspection_status
         if page.page_sections:
             page_dict["page_sections"] = page.page_sections
             seen_sections.update(sec.lower() for sec in page.page_sections)
@@ -661,7 +668,7 @@ def _build_exploration_prompt(exploration: WebsiteExploration, scope: str) -> st
         "`execution_readiness`, `manual_review_required`, exact observed `referenced_elements`, "
         "`verification_instructions`, and `assumptions`.\n"
         "3. Every expectation in `expected_result` must map to explicit steps and selectors (for navigation claiming a heading, include URL assertion + heading verification step + exact observed heading locator hint; "
-        "for heading selectors `h1`..`h6`, use ONLY exact `tag` values from `heading_items` with `tag_evidence == 'explicit_dom'` on that page; "
+        "for heading selectors `h1`..`h6`, use ONLY exact `tag` values from `heading_items` with `tag_evidence == 'explicit_dom'` on that page; you may use `role=heading[name='...']` ONLY when `heading_items` records `accessible_name_evidence == 'explicit_dom'` and tag level is not constrained (never emit `role=heading:has-text(...)`); "
         "for inputs/buttons, use `[name='...']`, element tag (`button` vs `input`), and `type='...'` ONLY when recorded with `*_evidence == 'explicit_dom'` on that page — NEVER fabricate `input[name=...]` from placeholder text or guess `input[type='submit']` for a `<button>`; "
         "for ordered checkboxes with observed states, `input[type='checkbox']` plus `checkbox 1` / `checkbox 2` steps is `deterministic_executable`). "
         "Downgrade unverified heading/element tags, input names, button types, or attributes (`provider_reported`/`inferred`/`unknown`), missing selectors, vague checks, or manual/auth flows to `manual_review_required` or `manual_setup_required`.\n"
@@ -670,6 +677,75 @@ def _build_exploration_prompt(exploration: WebsiteExploration, scope: str) -> st
         f"{serialized}\n"
         "--- END UNTRUSTED WEBSITE EXPLORATION DATA ---"
     )
+
+
+_HREF_LINK_RE = re.compile(r"""href\s*=\s*['"]([^'"]+)['"]""", re.IGNORECASE)
+_ROUTE_PATH_HINT_RE = re.compile(r"(?:^|[\s'\"(])(/[a-z0-9._~/%-]+)", re.IGNORECASE)
+
+
+def _build_scoped_evidence_for_test_case(
+    item: Any,
+    exploration: WebsiteExploration,
+    *,
+    resolved_page_url: str | None,
+    inspected_urls: dict[str, str],
+    fallback_exact_lower: set[str],
+    fallback_evidence_tokens: set[str],
+) -> tuple[set[str], set[str]]:
+    """Build page-scoped evidence for `resolved_page_url` plus explicitly navigated destination pages."""
+    if not resolved_page_url or not exploration.pages:
+        return fallback_exact_lower, fallback_evidence_tokens
+
+    scoped_exact, scoped_tokens = _build_page_evidence_index(exploration, resolved_page_url)
+
+    # Allow destination-page evidence only when this test explicitly navigates to another inspected URL.
+    nav_texts = [
+        *[str(h or "") for h in (getattr(item, "locator_hints", None) or [])],
+        *[str(s or "") for s in (getattr(item, "steps", None) or [])],
+        str(getattr(item, "expected_result", "") or ""),
+    ]
+    joined = " ".join(nav_texts)
+    dest_urls: list[str] = []
+
+    for match in _HREF_LINK_RE.finditer(joined):
+        candidate = urljoin(resolved_page_url, match.group(1).strip())
+        key = _normalized_url_key(candidate)
+        if key in inspected_urls:
+            dest_urls.append(inspected_urls[key])
+
+    for match in _ROUTE_PATH_HINT_RE.finditer(joined):
+        raw_route = match.group(1).strip().rstrip(".,;:'\")")
+        if not raw_route or raw_route == "/":
+            continue
+        candidate = urljoin(resolved_page_url, raw_route)
+        key = _normalized_url_key(candidate)
+        if key in inspected_urls:
+            dest_urls.append(inspected_urls[key])
+
+    source_key = _normalized_url_key(resolved_page_url)
+    for page in exploration.pages:
+        if _normalized_url_key(page.url) != source_key:
+            continue
+        for lnk in page.links:
+            if not (lnk.text and lnk.url):
+                continue
+            if lnk.text.strip().lower() in joined.lower():
+                candidate = urljoin(page.url, lnk.url)
+                dest_key = _normalized_url_key(candidate)
+                if dest_key in inspected_urls:
+                    dest_urls.append(inspected_urls[dest_key])
+
+    seen_dest_keys = {source_key}
+    for dest_url in dest_urls:
+        dkey = _normalized_url_key(dest_url)
+        if dkey in seen_dest_keys:
+            continue
+        seen_dest_keys.add(dkey)
+        d_exact, d_tokens = _build_page_evidence_index(exploration, dest_url)
+        scoped_exact.update(d_exact)
+        scoped_tokens.update(d_tokens)
+
+    return scoped_exact, scoped_tokens
 
 
 def _ground_exploration_test_case(
@@ -715,11 +791,30 @@ def _ground_exploration_test_case(
                 f"Target page URL '{item.page_url}' was not among inspected pages."
             )
 
-    # 2. Filter locator_hints to those supported by exploration evidence.
+    scoped_exact_lower, scoped_evidence_tokens = _build_scoped_evidence_for_test_case(
+        item,
+        exploration,
+        resolved_page_url=resolved_page_url,
+        inspected_urls=inspected_urls,
+        fallback_exact_lower=exact_lower,
+        fallback_evidence_tokens=evidence_tokens,
+    )
+
+    # 2. Filter locator_hints to those supported by page-scoped exploration evidence.
     grounded_locators: list[str] = []
     dropped_locators: list[str] = []
     for hint in item.locator_hints:
-        if _is_grounded_item(hint, exact_lower=exact_lower, evidence_tokens=evidence_tokens):
+        is_role_sel, _, is_role_valid, role_err = _parse_role_heading_selector(hint)
+        if is_role_sel and not is_role_valid:
+            dropped_locators.append(hint)
+            if role_err:
+                manual_reasons.append(role_err)
+            continue
+        if _is_grounded_item(
+            hint,
+            exact_lower=scoped_exact_lower,
+            evidence_tokens=scoped_evidence_tokens,
+        ):
             grounded_locators.append(hint)
         else:
             dropped_locators.append(hint)
@@ -731,11 +826,15 @@ def _ground_exploration_test_case(
             "One or more suggested locators lacked supporting exploration evidence and were omitted."
         )
 
-    # 3. Filter referenced_elements to observed elements.
+    # 3. Filter referenced_elements to observed elements on the scoped page(s).
     grounded_refs: list[str] = []
     dropped_refs: list[str] = []
     for ref in item.referenced_elements:
-        if _is_grounded_item(ref, exact_lower=exact_lower, evidence_tokens=evidence_tokens):
+        if _is_grounded_item(
+            ref,
+            exact_lower=scoped_exact_lower,
+            evidence_tokens=scoped_evidence_tokens,
+        ):
             grounded_refs.append(ref)
         else:
             tokens = {tok for tok in re.findall(r"[a-z0-9][a-z0-9_-]*", ref.lower()) if tok}
@@ -1362,3 +1461,222 @@ async def generate_test_plan_from_exploration(
             f"Gemini returned a test plan that failed schema validation: {error_summary}",
             status_code=502,
         ) from exc
+
+
+def _build_targeted_regeneration_prompt(
+    exploration: WebsiteExploration,
+    scope: str,
+    target_cases: list[TestCase],
+    failure_notes_by_id: dict[str, str],
+) -> str:
+    exploration_snapshot = _compact_exploration_for_prompt(exploration, scope)
+    serialized_exploration = json.dumps(exploration_snapshot, separators=(",", ":"), ensure_ascii=False)
+    targets_payload = [
+        {
+            "test_id": tc.test_id,
+            "title": tc.title,
+            "description": tc.description,
+            "page_url": tc.page_url,
+            "category": tc.category,
+            "priority": tc.priority,
+            "preconditions": tc.preconditions,
+            "steps": tc.steps,
+            "expected_result": tc.expected_result,
+            "locator_hints": tc.locator_hints,
+            "referenced_elements": tc.referenced_elements,
+            "manual_review_reason": tc.manual_review_reason,
+            "latest_execution_note": failure_notes_by_id.get(tc.test_id),
+        }
+        for tc in target_cases
+    ]
+    serialized_targets = json.dumps(targets_payload, separators=(",", ":"), ensure_ascii=False)
+    return (
+        f"Target Website URL: {exploration.url}\n"
+        f"Testing Scope: {scope}\n"
+        f"Targeted Test IDs To Repair ({len(target_cases)}): {', '.join(tc.test_id for tc in target_cases)}\n\n"
+        "Repair ONLY the listed blocked or failed test cases using verified `explicit_dom` evidence below.\n"
+        "STRICT RULES:\n"
+        "1. Preserve each case's EXACT `test_id`, target `page_url`, core objective, action sequence semantics, "
+        "and assertion intent (e.g. NEVER weaken masked-password checks to existence checks, NEVER weaken explicit H1/H2/H3 level checks "
+        "to generic `role=heading`, and NEVER drop or invert `required` / `disabled` / checked expectations).\n"
+        "2. Return one item per targeted `test_id`.\n"
+        "3. Only emit selectors backed by `explicit_dom` evidence on that page (for tag-agnostic headings without explicit level intent, "
+        "`role=heading[name='...']` is allowed only when `accessible_name_evidence == 'explicit_dom'`; never `role=heading:has-text(...)`).\n"
+        "4. If the original test intent CANNOT be verified from `explicit_dom` evidence without changing or weakening its intent, "
+        "keep the original assertions and set `execution_readiness = 'manual_review_required'` and `manual_review_required = true` with a clear reason.\n\n"
+        "--- TARGETED TEST CASES ---\n"
+        f"{serialized_targets}\n"
+        "--- END TARGETED TEST CASES ---\n\n"
+        "--- BEGIN UNTRUSTED WEBSITE EXPLORATION DATA ---\n"
+        f"{serialized_exploration}\n"
+        "--- END UNTRUSTED WEBSITE EXPLORATION DATA ---"
+    )
+
+
+def _mark_rejected_regeneration(original: TestCase, reason: str) -> TestCase:
+    combined_reason = (
+        f"{original.manual_review_reason} | {reason}".strip(" |")
+        if original.manual_review_reason
+        else reason
+    )
+    next_readiness: ExecutionReadiness = (
+        "manual_setup_required"
+        if original.execution_readiness == "manual_setup_required"
+        else "manual_review_required"
+    )
+    return original.model_copy(
+        update={
+            "execution_readiness": next_readiness,
+            "manual_review_required": True,
+            "manual_review_reason": _truncate_text(combined_reason, 500),
+            "verification_status": "proposed",
+        }
+    )
+
+
+async def regenerate_targeted_test_cases(
+    saved_plan: TestPlan,
+    exploration: WebsiteExploration,
+    *,
+    targeted_test_ids: list[str],
+    preserved_passed_ids: set[str],
+    failure_notes_by_id: dict[str, str] | None = None,
+    mode: Literal["evidence_only", "gemini_assisted"] = "evidence_only",
+    settings: Settings | None = None,
+) -> tuple[TestPlan, list[str], list[str]]:
+    """
+    Safely repair/regenerate only targeted blocked/failed test cases from `saved_plan`.
+
+    1. Works purely on copies of `saved_plan.test_cases`.
+    2. Never alters cases in `preserved_passed_ids` or non-targeted test cases.
+    3. Attempts deterministic DOM-evidence repair first; invokes Gemini only for still-unresolved
+       targets when `mode == 'gemini_assisted'`.
+    4. Validates intent preservation, page-scoped grounding, and uniqueness before returning.
+    """
+    notes = failure_notes_by_id or {}
+    inspected_urls, exact_lower, evidence_tokens = _build_evidence_index(exploration)
+    target_order = [tid.strip() for tid in targeted_test_ids if tid and tid.strip() and tid.strip() not in preserved_passed_ids]
+    target_set = set(target_order)
+
+    replaced_by_id: dict[str, TestCase] = {}
+    unresolved_targets: list[TestCase] = []
+    regenerated_ids: list[str] = []
+    unchanged_ids: list[str] = []
+
+    # Step 1: Deterministic evidence repair first (never mutates `saved_plan`).
+    for tc in saved_plan.test_cases:
+        if tc.test_id not in target_set:
+            continue
+        repaired_tc, was_repaired, _ = _repair_test_case_from_explicit_dom(
+            tc,
+            exploration,
+            inspected_urls=inspected_urls,
+            exact_lower=exact_lower,
+            evidence_tokens=evidence_tokens,
+        )
+        if was_repaired:
+            intent_ok, _ = _validate_regenerated_intent_preserved(
+                tc,
+                repaired_tc,
+                exploration,
+                inspected_urls=inspected_urls,
+                exact_lower=exact_lower,
+                evidence_tokens=evidence_tokens,
+            )
+            if intent_ok and repaired_tc.execution_readiness == "deterministic_executable":
+                replaced_by_id[tc.test_id] = repaired_tc.model_copy(update={"verification_status": "proposed"})
+                regenerated_ids.append(tc.test_id)
+                continue
+        unresolved_targets.append(tc)
+
+    # Step 2: Gemini-assisted fallback ONLY for remaining unresolved targets when explicitly requested.
+    if unresolved_targets and mode == "gemini_assisted":
+        active_settings = settings or get_settings()
+        if not active_settings.gemini_api_key:
+            raise GeminiServiceError("Gemini API key is not configured for gemini_assisted regeneration.", status_code=503)
+
+        prompt = _build_targeted_regeneration_prompt(
+            exploration,
+            saved_plan.scope,
+            unresolved_targets,
+            notes,
+        )
+        generated = await _call_gemini_structured(
+            active_settings=active_settings,
+            system_instruction=_EXPLORATION_SYSTEM_INSTRUCTION,
+            prompt=prompt,
+            response_schema=_ExplorationGeneratedTestPlan,
+            operation="regenerate_blocked_tests",
+            exploration_id=exploration.exploration_id,
+        )
+        if not generated.test_cases:
+            raise GeminiServiceError(
+                "Gemini returned zero test cases during targeted regeneration.",
+                status_code=502,
+            )
+
+        candidates_by_id: dict[str, _ExplorationGeneratedTestCase] = {}
+        for cand in generated.test_cases:
+            norm_id = cand.test_id.strip()
+            if norm_id and norm_id not in candidates_by_id:
+                candidates_by_id[norm_id] = cand
+
+        for idx, original_tc in enumerate(unresolved_targets, start=1):
+            cand_item = candidates_by_id.get(original_tc.test_id)
+            if cand_item is None:
+                unchanged_ids.append(original_tc.test_id)
+                continue
+
+            grounded_candidate = _ground_exploration_test_case(
+                cand_item,
+                index=idx,
+                exploration=exploration,
+                inspected_urls=inspected_urls,
+                exact_lower=exact_lower,
+                evidence_tokens=evidence_tokens,
+            ).model_copy(update={"test_id": original_tc.test_id, "verification_status": "proposed"})
+
+            intent_ok, intent_reason = _validate_regenerated_intent_preserved(
+                original_tc,
+                grounded_candidate,
+                exploration,
+                inspected_urls=inspected_urls,
+                exact_lower=exact_lower,
+                evidence_tokens=evidence_tokens,
+            )
+            if not intent_ok:
+                replaced_by_id[original_tc.test_id] = _mark_rejected_regeneration(
+                    original_tc,
+                    intent_reason or "Regenerated candidate altered original test objective; manual review retained.",
+                )
+                unchanged_ids.append(original_tc.test_id)
+                continue
+
+            replaced_by_id[original_tc.test_id] = grounded_candidate
+            regenerated_ids.append(original_tc.test_id)
+    else:
+        for tc in unresolved_targets:
+            unchanged_ids.append(tc.test_id)
+
+    # Step 3: Assemble merged plan, keeping preserved/untouched cases intact and ensuring unique test IDs.
+    merged_cases: list[TestCase] = []
+    seen_ids: set[str] = set()
+    for tc in saved_plan.test_cases:
+        if tc.test_id in preserved_passed_ids or tc.test_id not in target_set:
+            candidate = tc.model_copy(deep=True)
+        else:
+            candidate = replaced_by_id.get(tc.test_id, tc.model_copy(deep=True))
+        if candidate.test_id in seen_ids:
+            raise ValueError(f"Duplicate test_id '{candidate.test_id}' detected during regeneration.")
+        seen_ids.add(candidate.test_id)
+        merged_cases.append(candidate)
+
+    updated_plan = saved_plan.model_copy(
+        update={
+            "url": exploration.url,
+            "exploration_status": exploration.status,
+            "test_cases": merged_cases,
+        },
+        deep=True,
+    )
+    return updated_plan, regenerated_ids, unchanged_ids

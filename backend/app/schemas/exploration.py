@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from app.schemas.test import validate_public_http_url
 
 EvidenceProvenance = Literal["explicit_dom", "provider_reported", "inferred", "unknown"]
+AccessibleNameSource = Literal["aria_labelledby", "aria_label", "dom_text", "aria_snapshot", "unknown"]
 DomInspectionStatus = Literal["not_run", "completed", "partial", "failed", "blocked", "skipped"]
 HeadingLevel = Literal["h1", "h2", "h3", "h4", "h5", "h6"]
 _VALID_HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
@@ -368,12 +369,38 @@ def _coerce_link_items(value: object) -> list[Any]:
 
 
 class HeadingInfo(BaseModel):
-    """Metadata describing an observed heading element and its DOM tag provenance."""
+    """Metadata describing an observed heading element and its DOM tag/accessible-name provenance."""
 
-    text: str = Field(..., min_length=1, description="Visible heading text.")
+    text: str = Field(..., min_length=1, description="Visible heading text or accessible label.")
     tag: HeadingLevel | None = Field(
         default=None,
-        description="Observed HTML heading tag level (h1..h6) when known, else None.",
+        description="Observed HTML heading tag level (h1..h6) when native heading, else None.",
+    )
+    element_tag: str | None = Field(
+        default=None,
+        description="Observed HTML element tag (h1..h6, div, span, etc.) when known.",
+    )
+    is_aria_heading: bool = Field(
+        default=False,
+        description="True when element carries explicit role='heading'.",
+    )
+    aria_level: int | None = Field(
+        default=None,
+        ge=1,
+        le=6,
+        description="Heading level 1..6 from native tag or aria-level attribute when known.",
+    )
+    accessible_name: str | None = Field(
+        default=None,
+        description="Playwright-verified computed accessible name when reliably established.",
+    )
+    accessible_name_evidence: EvidenceProvenance = Field(
+        default="unknown",
+        description="Provenance of accessible_name (only explicit_dom when individually verified).",
+    )
+    accessible_name_source: AccessibleNameSource = Field(
+        default="unknown",
+        description="DOM source contributing to the heading accessible name.",
     )
     page_url: str | None = Field(
         default=None,
@@ -384,10 +411,16 @@ class HeadingInfo(BaseModel):
         description="Whether tag was explicitly observed in the DOM, provider-reported, inferred, or unknown.",
     )
 
-    @field_validator("text", "page_url", mode="before")
+    @field_validator("text", "page_url", "accessible_name", mode="before")
     @classmethod
     def _clean_heading_text(cls, value: object) -> str | None:
         return _clean_optional_text(value)
+
+    @field_validator("element_tag", mode="before")
+    @classmethod
+    def _clean_element_tag(cls, value: object) -> str | None:
+        cleaned = _clean_optional_text(value)
+        return cleaned.lower() if cleaned else None
 
     @field_validator("tag", mode="before")
     @classmethod
@@ -398,10 +431,29 @@ class HeadingInfo(BaseModel):
         lower = cleaned.lower()
         return lower if lower in _VALID_HEADING_TAGS else None
 
-    @field_validator("tag_evidence", mode="before")
+    @field_validator("aria_level", mode="before")
+    @classmethod
+    def _clean_aria_level(cls, value: object) -> int | None:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            lvl = int(value)
+        except (TypeError, ValueError):
+            return None
+        return lvl if 1 <= lvl <= 6 else None
+
+    @field_validator("tag_evidence", "accessible_name_evidence", mode="before")
     @classmethod
     def _clean_tag_provenance(cls, value: object) -> str:
         return _normalize_provenance(value)
+
+    @field_validator("accessible_name_source", mode="before")
+    @classmethod
+    def _clean_acc_source(cls, value: object) -> str:
+        cleaned = (_clean_optional_text(value) or "unknown").lower().replace("-", "_")
+        if cleaned in {"aria_labelledby", "aria_label", "dom_text", "aria_snapshot", "unknown"}:
+            return cleaned
+        return "unknown"
 
     @model_validator(mode="after")
     def _reconcile_heading_provenance(self) -> HeadingInfo:
@@ -411,6 +463,12 @@ class HeadingInfo(BaseModel):
             self.tag_evidence = "provider_reported"
         elif self.tag_evidence == "unknown":
             self.tag = None
+        if self.accessible_name is None:
+            self.accessible_name_evidence = "unknown"
+        elif "accessible_name_evidence" not in self.model_fields_set:
+            self.accessible_name_evidence = "provider_reported"
+        elif self.accessible_name_evidence == "unknown":
+            self.accessible_name = None
         return self
 
 

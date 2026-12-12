@@ -1443,14 +1443,7 @@ async def execute_test_cases(
     ]
 
     if plan_store is not None:
-        try:
-            plan_store.update_verification_statuses(exploration_id, ordered_results)
-        except Exception as exc:
-            logger.warning(
-                "Could not update verification_status in TestPlanStore for exploration_id=%s: %s",
-                exploration_id,
-                type(exc).__name__,
-            )
+        plan_store.update_verification_statuses(exploration_id, ordered_results)
 
     total_duration_ms = round((time.monotonic() - run_started) * 1000.0, 2)
     attempted_count = sum(1 for r in ordered_results if r.attempted)

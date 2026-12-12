@@ -1048,6 +1048,11 @@ def _normalize_heading_item(raw_item: Any, default_page_url: str | None) -> dict
         "tag": effective_tag,
         "page_url": _clean_text(raw_item.get("page_url")) or default_page_url,
         "tag_evidence": normalized_evidence,
+        "accessible_name": _clean_text(raw_item.get("accessible_name")),
+        "accessible_name_evidence": _demote_provider_provenance(
+            raw_item.get("accessible_name_evidence"),
+            has_value=_clean_text(raw_item.get("accessible_name")) is not None,
+        ),
     }
     return HeadingInfo.model_validate(cleaned).model_dump()
 

@@ -34,6 +34,8 @@ from app.schemas import (
     PaginatedProjectsResponse,
     PaginatedTestPlansResponse,
     ProjectDetail,
+    RegenerateBlockedTestsRequest,
+    RegenerateBlockedTestsResponse,
     TestExecutionRequest,
     TestPlan,
     TestPlanDetail,
@@ -44,17 +46,22 @@ from app.services.dom_inspector import inspect_exploration_dom
 from app.services.exploration_store import (
     ExplorationStore,
     ExplorationStoreError,
+    validate_exploration_id,
 )
 from app.services.gemini import (
     GeminiConfigurationError,
     GeminiServiceError,
     generate_test_plan,
     generate_test_plan_from_exploration,
+    regenerate_targeted_test_cases,
 )
 from app.services.playwright_executor import execute_test_cases
 from app.services.test_plan_store import (
+    TestPlanConflictError,
+    TestPlanNotFoundError,
     TestPlanStore,
     TestPlanStoreError,
+    TestPlanWriteError,
 )
 from app.services.tinyfish import (
     TinyFishConfigurationError,
@@ -142,6 +149,7 @@ def create_app() -> FastAPI:
         ),
     )
     application.state.inflight_explorations = set()
+    application.state.inflight_plan_regenerations = set()
 
     application.add_middleware(
         CORSMiddleware,
@@ -385,12 +393,21 @@ def create_app() -> FastAPI:
     ) -> InspectAndGenerateResponse:
         """Retrieve a saved completed exploration and generate grounded Gemini test cases."""
         load_started = time.monotonic()
+        existing_db_updated_at = None
+        existing_json_updated_at: str | None = None
         try:
             if db is not None:
-                record = PersistenceRepository(db).get_stored_exploration_record(request.exploration_id)
+                repo = PersistenceRepository(db)
+                record = repo.get_stored_exploration_record(request.exploration_id)
+                existing_db_updated_at = repo.get_optional_test_plan_updated_at(record.exploration_id)
+                db.rollback()
             else:
                 record = store.get(request.exploration_id)
-        except (ExplorationStoreError, PersistenceError) as exc:
+                try:
+                    existing_json_updated_at = plan_store.get(record.exploration_id).updated_at
+                except TestPlanNotFoundError:
+                    existing_json_updated_at = None
+        except (ExplorationStoreError, TestPlanStoreError, PersistenceError) as exc:
             raise HTTPException(
                 status_code=exc.status_code,
                 detail=str(exc),
@@ -415,9 +432,14 @@ def create_app() -> FastAPI:
                 PersistenceRepository(db).save_test_plan(
                     test_plan,
                     exploration_id=record.exploration_id,
+                    expected_updated_at=existing_db_updated_at,
                 )
             else:
-                plan_store.save(test_plan, exploration_id=record.exploration_id)
+                plan_store.save(
+                    test_plan,
+                    exploration_id=record.exploration_id,
+                    expected_updated_at=existing_json_updated_at,
+                )
         except GeminiConfigurationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -456,6 +478,262 @@ def create_app() -> FastAPI:
         )
 
     @application.post(
+        "/api/tests/regenerate-blocked",
+        response_model=RegenerateBlockedTestsResponse,
+        status_code=status.HTTP_200_OK,
+        tags=["Test Generation"],
+        summary="Safely repair/regenerate blocked or failed test cases in a saved test plan",
+    )
+    async def regenerate_blocked_tests(
+        request: RegenerateBlockedTestsRequest,
+        app_settings: Settings = Depends(get_settings),
+        store: ExplorationStore = Depends(get_exploration_store),
+        plan_store: TestPlanStore = Depends(get_test_plan_store),
+        db: Session | None = Depends(get_db_optional),
+    ) -> RegenerateBlockedTestsResponse:
+        """
+        Regenerate only blocked, failed, or explicitly requested test cases while preserving
+        passing test cases, original test intent, and atomic concurrency safety.
+        """
+        repo = PersistenceRepository(db) if db is not None else None
+        plan_row = None
+        stored_plan_record = None
+
+        try:
+            if repo is not None:
+                plan_row = repo.get_test_plan_record_by_uuid(request.test_plan_id)
+                saved_plan = TestPlan.model_validate(plan_row.plan_payload)
+                plan_id_str = str(plan_row.id)
+                resolved_exploration_id = plan_row.exploration_id or saved_plan.exploration_id
+                if request.exploration_id and resolved_exploration_id != request.exploration_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=(
+                            f"Provided exploration_id '{request.exploration_id}' does not match "
+                            f"test plan '{plan_id_str}'."
+                        ),
+                    )
+                if not resolved_exploration_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail="Target test plan is not linked to a saved website exploration.",
+                    )
+                exploration = repo.get_stored_exploration_record(resolved_exploration_id).exploration
+                loaded_db_updated_at = plan_row.updated_at
+                loaded_json_updated_at = None
+            else:
+                # Single-worker JSON fallback assumes one saved plan file per exploration_id.
+                validated_plan_id = validate_exploration_id(request.test_plan_id)
+                if request.exploration_id and request.exploration_id != validated_plan_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=(
+                            f"Provided exploration_id '{request.exploration_id}' does not match "
+                            f"test_plan_id '{validated_plan_id}'."
+                        ),
+                    )
+                if request.execution_id is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail="execution_id lookup is supported only with PostgreSQL persistence.",
+                    )
+                stored_plan_record = plan_store.get(validated_plan_id)
+                saved_plan = stored_plan_record.test_plan
+                plan_id_str = validated_plan_id
+                resolved_exploration_id = validated_plan_id
+                exploration = store.get(resolved_exploration_id).exploration
+                loaded_db_updated_at = None
+                loaded_json_updated_at = stored_plan_record.updated_at
+        except (ExplorationStoreError, TestPlanStoreError, PersistenceError) as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=str(exc),
+            ) from exc
+
+        inflight_plans: set[str] = application.state.inflight_plan_regenerations
+        if plan_id_str in inflight_plans:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"A regeneration request for test plan '{plan_id_str}' is already in progress. "
+                    "Retry once it completes."
+                ),
+            )
+
+        inflight_plans.add(plan_id_str)
+        try:
+            if repo is not None and plan_row is not None:
+                global_outcomes = repo.resolve_plan_execution_outcomes(
+                    plan_row,
+                    execution_id=None,
+                )
+                scoped_outcomes = (
+                    repo.resolve_plan_execution_outcomes(
+                        plan_row,
+                        execution_id=request.execution_id,
+                    )
+                    if request.execution_id is not None
+                    else global_outcomes
+                )
+            else:
+                global_outcomes = {}
+                scoped_outcomes = {}
+
+            cases_by_id = {tc.test_id: tc for tc in saved_plan.test_cases}
+            passed_ids: set[str] = set()
+            eligible_ids: list[str] = []
+            failure_notes_by_id: dict[str, str] = {}
+
+            for tc in saved_plan.test_cases:
+                if tc.test_id in global_outcomes:
+                    global_status, global_err = global_outcomes[tc.test_id]
+                else:
+                    global_status = tc.verification_status
+                    global_err = tc.manual_review_reason
+
+                if global_status == "passed":
+                    passed_ids.add(tc.test_id)
+
+                if tc.test_id in scoped_outcomes:
+                    scoped_status, scoped_err = scoped_outcomes[tc.test_id]
+                else:
+                    scoped_status, scoped_err = global_status, global_err
+
+                note_text = scoped_err or global_err
+                if note_text:
+                    failure_notes_by_id[tc.test_id] = note_text
+
+                if (
+                    scoped_status in {"blocked", "failed", "error"}
+                    or tc.execution_readiness == "manual_review_required"
+                ):
+                    if tc.test_id not in passed_ids or request.regenerate_passed:
+                        eligible_ids.append(tc.test_id)
+
+            if request.test_ids is not None:
+                missing_ids = [tid for tid in request.test_ids if tid not in cases_by_id]
+                if missing_ids:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Requested test_id(s) not found in test plan: {', '.join(missing_ids)}.",
+                    )
+                if not request.regenerate_passed:
+                    explicit_passed = [tid for tid in request.test_ids if tid in passed_ids]
+                    if explicit_passed:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=(
+                                f"Refusing to regenerate passed test case(s) ({', '.join(explicit_passed)}) "
+                                "while regenerate_passed=false."
+                            ),
+                        )
+                targeted_ids = list(request.test_ids)
+            else:
+                targeted_ids = eligible_ids
+
+            preserved_passed_ids = {
+                tid for tid in passed_ids if tid not in targeted_ids or not request.regenerate_passed
+            }
+
+            if not targeted_ids:
+                if repo is not None and plan_row is not None and loaded_db_updated_at is not None:
+                    repo.verify_test_plan_version(
+                        plan_row.id,
+                        expected_updated_at=loaded_db_updated_at,
+                    )
+                elif loaded_json_updated_at is not None:
+                    plan_store.verify_version_unmodified(
+                        resolved_exploration_id,
+                        expected_updated_at=loaded_json_updated_at,
+                    )
+                return RegenerateBlockedTestsResponse(
+                    test_plan_id=plan_id_str,
+                    exploration_id=resolved_exploration_id,
+                    mode=request.mode,
+                    targeted_test_ids=[],
+                    regenerated_test_ids=[],
+                    preserved_passed_test_ids=[tc.test_id for tc in saved_plan.test_cases if tc.test_id in preserved_passed_ids],
+                    unchanged_test_ids=[],
+                    test_plan=saved_plan,
+                )
+
+            updated_plan, regenerated_ids, unchanged_ids = await regenerate_targeted_test_cases(
+                saved_plan,
+                exploration,
+                targeted_test_ids=targeted_ids,
+                preserved_passed_ids=preserved_passed_ids,
+                failure_notes_by_id=failure_notes_by_id,
+                mode=request.mode,
+                settings=app_settings,
+            )
+
+            if updated_plan.model_dump(mode="json") != saved_plan.model_dump(mode="json"):
+                if repo is not None and plan_row is not None and loaded_db_updated_at is not None:
+                    repo.update_test_plan_cas(
+                        plan_row.id,
+                        updated_plan,
+                        expected_updated_at=loaded_db_updated_at,
+                    )
+                elif loaded_json_updated_at is not None:
+                    plan_store.update_if_unmodified(
+                        resolved_exploration_id,
+                        updated_plan,
+                        expected_updated_at=loaded_json_updated_at,
+                    )
+            else:
+                if repo is not None and plan_row is not None and loaded_db_updated_at is not None:
+                    repo.verify_test_plan_version(
+                        plan_row.id,
+                        expected_updated_at=loaded_db_updated_at,
+                    )
+                elif loaded_json_updated_at is not None:
+                    plan_store.verify_version_unmodified(
+                        resolved_exploration_id,
+                        expected_updated_at=loaded_json_updated_at,
+                    )
+
+            return RegenerateBlockedTestsResponse(
+                test_plan_id=plan_id_str,
+                exploration_id=resolved_exploration_id,
+                mode=request.mode,
+                targeted_test_ids=targeted_ids,
+                regenerated_test_ids=regenerated_ids,
+                preserved_passed_test_ids=[tc.test_id for tc in updated_plan.test_cases if tc.test_id in preserved_passed_ids],
+                unchanged_test_ids=unchanged_ids,
+                test_plan=updated_plan,
+            )
+        except GeminiConfigurationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+        except GeminiServiceError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=str(exc),
+            ) from exc
+        except (ExplorationStoreError, TestPlanStoreError, PersistenceError) as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=str(exc),
+            ) from exc
+        except SQLAlchemyError as exc:
+            logger.exception("Database error during targeted test regeneration")
+            if db is not None:
+                db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Database persistence error during test plan regeneration.",
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        finally:
+            inflight_plans.discard(plan_id_str)
+
+    @application.post(
         "/api/tests/execute",
         response_model=ExecutionSummary,
         status_code=status.HTTP_200_OK,
@@ -475,6 +753,9 @@ def create_app() -> FastAPI:
                 repo = PersistenceRepository(db)
                 exploration_record = repo.get_stored_exploration_record(request.exploration_id)
                 plan_record = repo.get_stored_test_plan_record(request.exploration_id)
+                # Release the read transaction before launching Playwright so no idle DB transaction
+                # stays open during browser execution and save_execution() begins a fresh transaction.
+                db.rollback()
             else:
                 exploration_record = store.get(request.exploration_id)
                 plan_record = plan_store.get(request.exploration_id)
@@ -490,15 +771,60 @@ def create_app() -> FastAPI:
                 plan_record.test_plan,
                 request.test_ids,
                 settings=app_settings,
-                plan_store=None if db is not None else plan_store,
+                plan_store=None,
             )
-            if db is not None:
-                PersistenceRepository(db).save_execution(summary)
-            return summary
         except (PersistenceError, ExplorationStoreError, TestPlanStoreError) as exc:
             raise HTTPException(
                 status_code=exc.status_code,
                 detail=str(exc),
+            ) from exc
+        except SQLAlchemyError as exc:
+            logger.exception("Database error during Playwright test execution")
+            if db is not None:
+                db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Database error while executing tests.",
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
+        try:
+            if db is not None:
+                PersistenceRepository(db).save_execution(summary)
+            else:
+                plan_store.update_verification_statuses(request.exploration_id, summary.results)
+            return summary
+        except (PersistenceError, ExplorationStoreError, TestPlanStoreError) as exc:
+            if isinstance(exc, TestPlanConflictError):
+                error_category = "lock_timeout"
+            elif isinstance(exc, TestPlanWriteError):
+                error_category = "write_failure"
+            elif exc.status_code == 422:
+                error_category = "validation_error"
+            else:
+                error_category = "persistence_error"
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={
+                    "error": str(exc),
+                    "error_category": error_category,
+                    "persisted": False,
+                    "execution_summary": summary.model_dump(mode="json"),
+                },
+            ) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "error": f"Disk write failure while persisting execution status: {type(exc).__name__}",
+                    "error_category": "write_failure",
+                    "persisted": False,
+                    "execution_summary": summary.model_dump(mode="json"),
+                },
             ) from exc
         except SQLAlchemyError as exc:
             logger.exception("Database error persisting execution results")
@@ -506,12 +832,22 @@ def create_app() -> FastAPI:
                 db.rollback()
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Database persistence error while saving execution history.",
+                detail={
+                    "error": "Database persistence error while saving execution history.",
+                    "error_category": "database_error",
+                    "persisted": False,
+                    "execution_summary": summary.model_dump(mode="json"),
+                },
             ) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=str(exc),
+                detail={
+                    "error": str(exc),
+                    "error_category": "validation_error",
+                    "persisted": False,
+                    "execution_summary": summary.model_dump(mode="json"),
+                },
             ) from exc
 
     @application.get(

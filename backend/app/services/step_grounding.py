@@ -20,7 +20,7 @@ from app.schemas.test import StepErrorCategory, TestCase, TestStepResult
 
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,}")
 _SELECTOR_IDENTIFIER_RE = re.compile(
-    r"""(?:#([a-z0-9_-]+)|\[(?:name|id|type|href|placeholder|aria-label|data-testid)=['"]?([^'"\]]+)['"]?\]|:has-text\(['"]([^'"]+)['"]\))""",
+    r"""(?:#([a-z0-9_-]+)|\[(?:name|id|type|href|placeholder|aria-label|data-testid)=['"]?([^'"\]]+)['"]?(?:\s*i)?\]|:has-text\(['"]([^'"]+)['"]\))""",
     re.IGNORECASE,
 )
 _HREF_ATTR_RE = re.compile(r"""\[href\s*=\s*['"]([^'"]+)['"]\]""", re.IGNORECASE)
@@ -104,7 +104,7 @@ _URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 _PATH_RE = re.compile(r"(?:^|\s)(/[A-Za-z0-9_./-]*)(?=$|[\s.,;:!?)'\"])")
 _QUOTED_TEXT_RE = re.compile(r"""['"]([^'"]{2,120})['"]""")
 _SELECTOR_PREFIX_RE = re.compile(
-    r"^(?:#|\.|\[|[a-z]+\[|[a-z]+#|[a-z]+\.|[a-z]+:has-text\(|h[1-6]\b|input\b|button\b|a\b|select\b|textarea\b|form\b)",
+    r"^(?:#|\.|\[|role=heading\b|[a-z]+\[|[a-z]+#|[a-z]+\.|[a-z]+:has-text\(|h[1-6]\b|input\b|button\b|a\b|select\b|textarea\b|form\b)",
     re.IGNORECASE,
 )
 _CHECKBOX_ORDINAL_RE = re.compile(r"\bcheckbox\s*#?\s*(\d+)\b", re.IGNORECASE)
@@ -116,7 +116,7 @@ _HEADING_HIERARCHY_RE = re.compile(r"\b(?:hierarchy|followed\s+by|heading\s+orde
 _HEADING_RE = re.compile(r"\b(?:heading|headings|subheading|subheadings|h1|h2|h3|header|banner)\b", re.IGNORECASE)
 _CHECKBOX_RE = re.compile(r"\b(?:checkbox|checkboxes|checked|unchecked)\b", re.IGNORECASE)
 _INPUT_RE = re.compile(
-    r"\b(?:input|inputs|field|fields|textbox|username|password|placeholder|required|attribute|attributes|type=|dropdown|select)\b",
+    r"\b(?:input|inputs|field|fields|textbox|username|password|placeholder|required|attribute|attributes|type=|dropdown|select|masked|obscured)\b",
     re.IGNORECASE,
 )
 _BUTTON_RE = re.compile(r"\b(?:button|buttons)\b", re.IGNORECASE)
@@ -125,7 +125,7 @@ _NOT_REQUIRED_ATTR_RE = re.compile(
     r"\bnot\s+required\b|\boptional\b(?:\s+(?:field|input|attribute))?\b",
     re.IGNORECASE,
 )
-_TYPE_ATTR_RE = re.compile(r"\btype\s*(?:=|attribute\b|is\s+['\"]?[a-z]+)", re.IGNORECASE)
+_TYPE_ATTR_RE = re.compile(r"\b(?:type\s*(?:=|attribute\b|is\s+['\"]?[a-z]+)|masked|obscured)\b", re.IGNORECASE)
 _VAGUE_PHRASE_RE = re.compile(
     r"^(?:verify|check|test|confirm|ensure|validate)?\s*"
     r"(?:the\s+|that\s+)?(?:website|site|web\s*app|application|page|everything|all\s+elements?|all\s+features?|it)"
@@ -207,6 +207,40 @@ class CompiledAction:
 
 _HEADING_TAG_PREFIX_RE = re.compile(r"^\s*(h[1-6])(?:\b|[:.#\[])", re.IGNORECASE)
 _HAS_TEXT_RE = re.compile(r":has-text\(\s*['\"]([^'\"]+)['\"]\s*\)", re.IGNORECASE)
+_ROLE_HEADING_SELECTOR_RE = re.compile(
+    r"""^\s*role=heading\s*\[\s*name\s*=\s*(['"])(.+?)\1\s*(i)?\s*\]\s*$""",
+    re.IGNORECASE,
+)
+
+
+def parse_role_heading_selector(selector: str) -> tuple[bool, str | None, bool, str | None]:
+    """Validate and parse strict Playwright role=heading[name='...'] selectors.
+
+    Returns (is_role_heading, exact_name, case_insensitive, syntax_error).
+    """
+    cleaned = (selector or "").strip()
+    lower = cleaned.lower()
+    if not lower.startswith("role=heading"):
+        return False, None, False, None
+    if ":has-text(" in lower or ":text(" in lower or ">>" in lower:
+        return (
+            True,
+            None,
+            False,
+            f"Unsupported Playwright selector '{cleaned}'; role=heading must use role=heading[name='...'] syntax.",
+        )
+    match = _ROLE_HEADING_SELECTOR_RE.match(cleaned)
+    if not match:
+        return (
+            True,
+            None,
+            False,
+            f"Bare or invalid role=heading selector '{cleaned}' requires explicit [name='...'].",
+        )
+    name = " ".join(match.group(2).split()).strip()
+    if not name:
+        return True, None, False, f"Heading selector '{cleaned}' has an empty [name=''] attribute."
+    return True, name, bool(match.group(3)), None
 
 
 def extract_heading_selector_tag(selector: str) -> str | None:
@@ -227,6 +261,65 @@ def validate_heading_selector_evidence(
 
     Returns (verified_tag, resolved_heading_text, block_reason, error_category).
     """
+    is_role, role_name, role_ci, role_err = parse_role_heading_selector(selector)
+    if is_role:
+        if role_err or not role_name:
+            err_cat: StepErrorCategory = (
+                "missing_evidence" if role_err and "requires explicit" in role_err else "unverified_expectation"
+            )
+            return None, None, role_err or "Invalid role=heading selector.", err_cat
+
+        role_key = role_name.lower()
+
+        def _item_matches_role(h: HeadingInfo) -> bool:
+            candidate_name = " ".join((h.accessible_name or h.text or "").split()).strip()
+            if not candidate_name:
+                return False
+            if role_ci:
+                return candidate_name.lower() == role_key
+            return candidate_name.lower() == role_key
+
+        all_matching = [h for h in heading_items if _item_matches_role(h)]
+        if len(all_matching) > 1:
+            return (
+                None,
+                None,
+                f"Heading selector '{selector}' matches multiple headings named '{role_name}' on '{current_page_url}'; ambiguous target blocked.",
+                "ambiguous_element",
+            )
+        if not all_matching:
+            in_page = any(h.strip().lower() == role_key for h in page_headings)
+            if in_page:
+                return (
+                    None,
+                    None,
+                    f"Heading '{role_name}' on '{current_page_url}' lacks explicit_dom accessible_name provenance; cannot verify '{selector}' deterministically.",
+                    "unverified_expectation",
+                )
+            return (
+                None,
+                None,
+                f"Heading '{role_name}' was not found in structured exploration evidence for '{current_page_url}'.",
+                "missing_evidence",
+            )
+
+        target_h = all_matching[0]
+        if target_h.accessible_name_evidence != "explicit_dom" or not target_h.accessible_name:
+            return (
+                None,
+                None,
+                f"Heading '{role_name}' on '{current_page_url}' has unverified accessible_name provenance ('{target_h.accessible_name_evidence}'); cannot verify '{selector}' deterministically.",
+                "unverified_expectation",
+            )
+        if not role_ci and target_h.accessible_name.strip() != role_name:
+            return (
+                None,
+                None,
+                f"Case-sensitive selector '{selector}' does not exactly match observed accessible name '{target_h.accessible_name}' on '{current_page_url}'.",
+                "unverified_expectation",
+            )
+        return None, target_h.accessible_name, None, None
+
     requested_tag = extract_heading_selector_tag(selector)
     has_text_match = _HAS_TEXT_RE.search(selector or "")
     sel_text = " ".join(has_text_match.group(1).split()).strip() if has_text_match else None
@@ -262,10 +355,14 @@ def validate_heading_selector_evidence(
         )
 
     target_lower = target_text.lower()
-    # Deduplicate exact identical heading records safely while keeping distinct tags/provenances visible.
+    # Preserve every independently verified accessible-name DOM node so genuine multi-element
+    # DOM duplicates remain ambiguous; deduplicate identical legacy/static tag records.
     deduped_items: list[HeadingInfo] = []
     seen_heading_sigs: set[tuple[str, str | None, str]] = set()
     for h in heading_items:
+        if h.accessible_name_evidence == "explicit_dom":
+            deduped_items.append(h)
+            continue
         sig = (h.text.strip().lower(), h.tag, h.tag_evidence)
         if sig not in seen_heading_sigs:
             seen_heading_sigs.add(sig)
@@ -734,6 +831,8 @@ def build_evidence_index(exploration: WebsiteExploration) -> tuple[dict[str, str
         for h_item in page.heading_items:
             if h_item.text:
                 evidence_strings.append(h_item.text)
+            if h_item.accessible_name:
+                evidence_strings.append(h_item.accessible_name)
         for link in page.links:
             for val in (link.text, link.url):
                 if val:
@@ -765,6 +864,54 @@ def build_evidence_index(exploration: WebsiteExploration) -> tuple[dict[str, str
             evidence_tokens.update(extract_meaningful_tokens(cleaned))
 
     return inspected_urls, exact_lower, evidence_tokens
+
+
+def build_page_evidence_index(
+    exploration: WebsiteExploration,
+    page_url: str | None,
+) -> tuple[set[str], set[str]]:
+    """Build exact_lower and evidence_tokens strictly scoped to one inspected page_url."""
+    target_url = page_url or exploration.url
+    page_info = find_page_info(exploration, target_url)
+    if page_info is None:
+        return set(), set()
+
+    evidence_strings: list[str] = [page_info.url]
+    if page_info.title:
+        evidence_strings.append(page_info.title)
+    if page_info.description:
+        evidence_strings.append(page_info.description)
+    evidence_strings.extend(page_info.headings)
+    for h_item in page_info.heading_items:
+        if h_item.text:
+            evidence_strings.append(h_item.text)
+        if h_item.accessible_name:
+            evidence_strings.append(h_item.accessible_name)
+    for link in _source_page_links(exploration, source_page_url=page_info.url, page_info=page_info):
+        for val in (link.text, link.url):
+            if val:
+                evidence_strings.append(val)
+    for btn in page_info.buttons:
+        _collect_button_evidence_strings(btn, evidence_strings)
+    for form in page_info.forms:
+        _collect_form_evidence_strings(form, evidence_strings, include_page_url=False)
+    for field in getattr(page_info, "inputs", []) or []:
+        _collect_field_evidence_strings(field, evidence_strings)
+    for cb in page_info.checkbox_items:
+        for val in (cb.label, cb.selector, cb.tag):
+            if val:
+                evidence_strings.append(val)
+    evidence_strings.extend(page_info.interactive_elements)
+    evidence_strings.extend(page_info.page_sections)
+
+    exact_lower: set[str] = set()
+    tokens: set[str] = set()
+    for text in evidence_strings:
+        cleaned = " ".join(text.split()).lower()
+        if cleaned:
+            exact_lower.add(cleaned)
+            tokens.update(extract_meaningful_tokens(cleaned))
+    return exact_lower, tokens
 
 
 def is_grounded_item(
@@ -1131,9 +1278,12 @@ def _resolve_grounded_link_navigation(
 
 
 def _selector_matches_kind(selector: str, kind: str) -> bool:
-    s = selector.lower()
+    s = selector.lower().strip()
     if kind == "heading":
-        return any(s.startswith(prefix) for prefix in ("h1", "h2", "h3", "h4", "h5", "h6"))
+        return (
+            any(s.startswith(prefix) for prefix in ("h1", "h2", "h3", "h4", "h5", "h6"))
+            or s.startswith("role=heading")
+        )
     if kind == "checkbox":
         if any(s.startswith(prefix) for prefix in ("h1", "h2", "h3", "h4", "h5", "h6")) or s.startswith("a") or "[href" in s:
             return False
@@ -1446,7 +1596,11 @@ def compile_test_case_steps(
             for sel in heading_selectors:
                 matched_text: str | None = None
                 has_text_m = _HAS_TEXT_RE.search(sel)
-                sel_quoted = " ".join(has_text_m.group(1).split()).strip() if has_text_m else None
+                _, role_name, _, _ = parse_role_heading_selector(sel)
+                sel_quoted = (
+                    role_name
+                    or (" ".join(has_text_m.group(1).split()).strip() if has_text_m else None)
+                )
                 for heading in all_headings:
                     if heading.lower() in lower and heading.lower() in sel.lower():
                         matched_text = heading
@@ -1884,13 +2038,13 @@ def extract_required_assertions(
     exp_lower = expected_result.lower()
 
     # Determine effective destination page reached by compiled navigation steps.
-    dest_url = initial_page_url or getattr(test_case, "page_url", None) or exploration.url
+    base_url = initial_page_url or getattr(test_case, "page_url", None) or exploration.url
+    dest_url = base_url
     for st in compiled_steps:
         if st.action in {"navigate", "navigate_link"} and st.expected_url:
             dest_url = st.expected_url
-    dest_page = find_page_info(exploration, dest_url)
-    base_page = find_page_info(exploration, initial_page_url or getattr(test_case, "page_url", None) or exploration.url)
-    source_links = _source_page_links(exploration, source_page_url=exploration.url, page_info=base_page)
+    base_page = find_page_info(exploration, base_url)
+    source_links = _source_page_links(exploration, source_page_url=base_url, page_info=base_page)
 
     required: list[RequiredAssertion] = []
 
@@ -1905,6 +2059,7 @@ def extract_required_assertions(
         return required
 
     # 2. Expected destination URL assertion
+    expected_dest_url: str | None = None
     if _EXPECTED_URL_NAV_RE.search(exp_lower) or _URL_RE.search(expected_result) or _PATH_RE.search(expected_result):
         resolved_dest, _, _ = _resolve_inspected_url_from_step(
             expected_result,
@@ -1916,6 +2071,7 @@ def extract_required_assertions(
         nav_link_dests = [st.expected_url for st in compiled_steps if st.action == "navigate_link" and st.expected_url]
         effective_expected_url = resolved_dest or (nav_link_dests[-1] if nav_link_dests else None)
         if effective_expected_url:
+            expected_dest_url = effective_expected_url
             required.append(
                 RequiredAssertion(
                     kind="url",
@@ -1923,6 +2079,9 @@ def extract_required_assertions(
                     expected_url=effective_expected_url,
                 )
             )
+
+    dest_page = find_page_info(exploration, expected_dest_url or dest_url)
+    expected_dest_page = find_page_info(exploration, expected_dest_url) if expected_dest_url else None
 
     # Mask URLs and route paths before scanning prose for UI element nouns
     # (so '/checkboxes' or '/login' in expected_result is treated as a URL, not a checkbox/form control).
@@ -1933,7 +2092,11 @@ def extract_required_assertions(
     if _HEADING_RE.search(exp_prose_lower):
         candidate_headings = list(
             dict.fromkeys(
-                [*(dest_page.headings if dest_page else []), *(base_page.headings if base_page else [])]
+                [
+                    *(dest_page.headings if dest_page else []),
+                    *(expected_dest_page.headings if expected_dest_page else []),
+                    *(base_page.headings if base_page else []),
+                ]
             )
         )
         matched_headings = [h for h in candidate_headings if h.lower() in exp_prose_lower]
@@ -1963,15 +2126,19 @@ def extract_required_assertions(
     exp_controls_lower = exp_prose_lower
     for h_term in matched_heading_terms:
         exp_controls_lower = exp_controls_lower.replace(h_term.lower(), " ")
+    exp_controls_lower = re.sub(
+        r"\bheading(?:s)?\s+checkboxes\b|\bcheckboxes\s+heading(?:s)?\b",
+        " heading ",
+        exp_controls_lower,
+    )
 
     # 4. Expected form / input visibility & attributes
     if _EXPECTED_INPUT_OR_FORM_RE.search(exp_controls_lower):
-        dest_fields = [
-            fld.name
-            for frm in (dest_page.forms if dest_page else exploration.forms)
-            for fld in frm.fields
-            if fld.name
+        dest_field_objs = [
+            *(getattr(dest_page, "inputs", []) or [] if dest_page else []),
+            *(fld for frm in (dest_page.forms if dest_page else exploration.forms) for fld in frm.fields),
         ]
+        dest_fields = [fld.name for fld in dest_field_objs if fld.name]
         matched_fields = [name for name in dict.fromkeys(dest_fields) if re.search(rf"\b{re.escape(name.lower())}\b", exp_controls_lower)]
         if matched_fields:
             for fname in matched_fields:
@@ -2432,3 +2599,1160 @@ def deduplicate_test_cases(
 
     deduped = [best_by_key[k] for k in kept_order]
     return ensure_unique_test_ids(deduped)
+
+
+_EXPLICIT_HEADING_TAG_RE = re.compile(r"(?<![a-z0-9_-])h([1-6])(?![a-z0-9_-])", re.IGNORECASE)
+_MASKED_FIELD_RE = re.compile(
+    r"\b(?:masked|obscured|hidden\s+characters|type\s*=?\s*['\"]?password['\"]?)\b",
+    re.IGNORECASE,
+)
+_DISABLED_TRUE_RE = re.compile(r"(?<!not\s)\bdisabled\b", re.IGNORECASE)
+_ENABLED_TRUE_RE = re.compile(r"\b(?:not\s+disabled|enabled)\b", re.IGNORECASE)
+_CHECKED_EXPECT_RE = re.compile(r"\bunchecked\b|\bnot\s+checked\b|\bchecked\b", re.IGNORECASE)
+_CLAUSE_CB_STATE_RE = re.compile(r"\bunchecked\b|\bnot\s+checked\b|\bchecked\b", re.IGNORECASE)
+_AMBIGUOUS_CB_RE = re.compile(
+    r"\b(?:checked\s+or\s+unchecked|unchecked\s+or\s+checked|either\s+(?:checked|unchecked))\b",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_VALUE_RE = re.compile(
+    r"""\bplaceholder\b\s*(?:=|is|attribute(?:\s+(?:is|of))?|text(?:\s+is)?|:|as)?\s*(?:of\s+)?(?P<q>['"])(.{1,160}?)(?P=q)""",
+    re.IGNORECASE,
+)
+_PRECEDING_PLACEHOLDER_RE = re.compile(
+    r"""(?P<q>['"])(.{1,160}?)(?P=q)\s+placeholder\b""",
+    re.IGNORECASE,
+)
+_INPUT_TYPE_VALUE_RE = re.compile(
+    r"""(?:\btype\s*(?:=|is|attribute(?:\s+(?:is|of))?|:)\s*['"]?([a-z0-9_-]+)['"]?|\[type\s*=\s*['"]?([a-z0-9_-]+)['"]?\])""",
+    re.IGNORECASE,
+)
+_GENERIC_BUTTON_MODIFIERS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "all",
+        "any",
+        "both",
+        "each",
+        "this",
+        "that",
+        "visible",
+        "displayed",
+        "available",
+        "present",
+        "primary",
+        "secondary",
+        "main",
+        "footer",
+        "header",
+        "toolbar",
+        "sidebar",
+        "section",
+        "modal",
+        "dialog",
+        "card",
+        "menu",
+        "top",
+        "bottom",
+        "left",
+        "right",
+        "form",
+        "page",
+        "disabled",
+        "enabled",
+        "click",
+        "press",
+        "tap",
+        "hover",
+        "select",
+        "verify",
+        "check",
+        "inspect",
+        "confirm",
+        "ensure",
+        "assert",
+        "locate",
+        "find",
+        "show",
+        "display",
+        "see",
+        "trigger",
+        "triggers",
+        "ui",
+        "on",
+        "in",
+        "at",
+        "for",
+        "of",
+        "to",
+        "with",
+        "is",
+        "are",
+        "be",
+        "and",
+        "or",
+    }
+)
+_LEADING_BUTTON_MODIFIERS = _GENERIC_BUTTON_MODIFIERS
+_TRAILING_BUTTON_MODIFIERS = frozenset(
+    {
+        "visible",
+        "displayed",
+        "available",
+        "present",
+        "enabled",
+        "disabled",
+    }
+)
+_GENERIC_PROSE_NON_BUTTON_WORDS = frozenset(
+    {
+        "expected",
+        "actual",
+        "intended",
+        "default",
+        "fallback",
+        "target",
+        "missing",
+        "unknown",
+        "verified",
+        "unverified",
+        "grounded",
+        "ambiguous",
+        "generic",
+        "standard",
+        "common",
+        "custom",
+        "same",
+        "other",
+        "another",
+        "first",
+        "second",
+        "third",
+        "existing",
+        "remaining",
+    }
+)
+_LOWERCASE_AMBIGUOUS_CONTROL_WORDS = frozenset({"submit", "reset"})
+_NON_BUTTON_CONTROL_NOUNS = frozenset(
+    {
+        "checkbox",
+        "checkboxes",
+        "input",
+        "inputs",
+        "field",
+        "fields",
+        "textbox",
+        "dropdown",
+        "select",
+        "link",
+        "links",
+        "form",
+        "forms",
+        "navigation",
+        "nav",
+        "heading",
+        "headings",
+        "title",
+        "page",
+        "url",
+        "tab",
+        "keyboard",
+        "focus",
+        "scroll",
+        "cookie",
+        "attribute",
+        "attributes",
+        "placeholder",
+        "required",
+        "disabled",
+        "user",
+        "browser",
+        "step",
+        "steps",
+        "test",
+        "control",
+        "controls",
+        "action",
+        "actions",
+        "button",
+        "buttons",
+    }
+)
+
+
+def _extract_disabled_states(text: str) -> tuple[str, ...]:
+    cleaned = text.lower()
+    states: set[str] = set()
+    if _ENABLED_TRUE_RE.search(cleaned):
+        states.add("enabled")
+    no_not_disabled = _ENABLED_TRUE_RE.sub(" ", cleaned)
+    if _DISABLED_TRUE_RE.search(no_not_disabled):
+        states.add("disabled")
+    return tuple(sorted(states))
+
+
+def _extract_placeholder_values(text: str) -> tuple[str, ...]:
+    vals: list[str] = []
+    for match in _PLACEHOLDER_VALUE_RE.finditer(text):
+        cleaned = " ".join(match.group(2).split()).strip().lower()
+        if cleaned and cleaned not in vals:
+            vals.append(cleaned)
+    for match in _PRECEDING_PLACEHOLDER_RE.finditer(text):
+        cleaned = " ".join(match.group(2).split()).strip().lower()
+        if cleaned and cleaned not in vals:
+            vals.append(cleaned)
+    return tuple(vals)
+
+
+def _extract_input_type_values(text: str, *, include_masked: bool = True) -> tuple[str, ...]:
+    vals: list[str] = []
+    for match in _INPUT_TYPE_VALUE_RE.finditer(text):
+        raw = (match.group(1) or match.group(2) or "").strip().lower()
+        if raw and raw not in {"checkbox", "submit", "button", "reset"} and raw not in vals:
+            vals.append(raw)
+    if include_masked and _MASKED_FIELD_RE.search(text) and "password" not in vals:
+        vals.append("password")
+    return tuple(sorted(vals))
+
+
+def _extract_button_selector_labels(locator_hints: list[str]) -> tuple[str, ...]:
+    """Extract explicit visible label(s) from button/submit locator hints (never [type='submit'])."""
+    labels: list[str] = []
+    for hint in locator_hints:
+        h = (hint or "").strip()
+        hl = h.lower()
+        if "button" in hl or "type='submit'" in hl or 'type="submit"' in hl or "type='button'" in hl or 'type="button"' in hl:
+            ht = _HAS_TEXT_RE.search(h)
+            if ht:
+                cleaned = " ".join(ht.group(1).split()).strip().lower()
+                if cleaned and cleaned not in _TRAILING_BUTTON_MODIFIERS and cleaned not in _NON_BUTTON_CONTROL_NOUNS:
+                    if cleaned not in labels:
+                        labels.append(cleaned)
+            al = re.search(r"""\[(?:aria-label|value)\s*=\s*(['"])(.+?)\1""", h, re.IGNORECASE)
+            if al:
+                cleaned = " ".join(al.group(2).split()).strip().lower()
+                if cleaned and cleaned not in _TRAILING_BUTTON_MODIFIERS and cleaned not in _NON_BUTTON_CONTROL_NOUNS:
+                    if cleaned not in labels:
+                        labels.append(cleaned)
+    return tuple(labels)
+
+
+def _button_target_in_text(target: str, haystack: str) -> bool:
+    """Match a button target with token boundaries that support symbolic labels like '+ Add' or '$ Pay'."""
+    cleaned = " ".join(str(target or "").split()).strip().lower()
+    if not cleaned:
+        return False
+    escaped = re.escape(cleaned)
+    # Require non-alphanumeric boundaries on both sides (so '+ add' matches in 'verify + add button',
+    # not inside 'foo+addbar', and 'sign in' does not match inside 'resign instead').
+    pattern = rf"(?:^|(?<![a-z0-9_])){escaped}(?:$|(?![a-z0-9_]))"
+    return bool(re.search(pattern, haystack.lower()))
+
+
+def _extract_button_targets_from_test(
+    title: str,
+    steps: list[str],
+    expected: str,
+    locator_hints: list[str],
+) -> tuple[str, ...]:
+    """Extract explicit visible button/control/action targets from selectors and actionable prose.
+
+    Preserves multi-word labels ('Save Changes', 'Sign In', 'Log On', 'Save and Continue'),
+    symbolic labels ('+ Add', '$ Pay', '@ Mention'), and targets phrased as '<Target> control' or
+    '<Target> action', while never treating `type='submit'`/`type='reset'` or generic prose
+    ('Expected control', 'submit control behavior') as visible button labels.
+    """
+    targets: list[str] = []
+    excluded_all = (
+        _LEADING_BUTTON_MODIFIERS
+        | _TRAILING_BUTTON_MODIFIERS
+        | _GENERIC_PROSE_NON_BUTTON_WORDS
+        | _NON_BUTTON_CONTROL_NOUNS
+    )
+
+    def _add(raw: str | None) -> None:
+        if not raw:
+            return
+        cleaned = " ".join(str(raw).split()).strip().lower()
+        if not cleaned or cleaned in excluded_all:
+            return
+        if cleaned not in targets:
+            targets.append(cleaned)
+
+    for lbl in _extract_button_selector_labels(locator_hints):
+        _add(lbl)
+
+    noun_group = r"(?:buttons?|btns?|controls?|actions?|ctas?)"
+    quoted_before_re = re.compile(rf"""(?P<q>['"])([^'"]{{1,80}})(?P=q)\s+{noun_group}\b""", re.IGNORECASE)
+    quoted_after_re = re.compile(
+        rf"""\b{noun_group}\s+(?:labeled|named|with\s+(?:text|label))?\s*(?P<q>['"])([^'"]{{1,80}})(?P=q)""",
+        re.IGNORECASE,
+    )
+    token_part = r"(?:[+$@#]\s*)?[A-Za-z0-9&'][A-Za-z0-9'&_-]*"
+    phrase_before_re = re.compile(
+        rf"""(?:^|(?<=[\s(\['"]))({token_part}(?:\s+{token_part}){{0,4}})\s+({noun_group})\b""",
+        re.IGNORECASE,
+    )
+
+    for segment in [title, *steps, expected]:
+        seg = str(segment or "")
+        for m in quoted_before_re.finditer(seg):
+            _add(m.group(2))
+        for m in quoted_after_re.finditer(seg):
+            _add(m.group(2))
+
+        for m in phrase_before_re.finditer(seg):
+            raw_phrase = m.group(1)
+            noun_used = m.group(2).lower()
+            is_plural_noun = noun_used in {"buttons", "btns", "controls", "actions", "ctas"}
+            # Split multi-button coordinations only on plural nouns (e.g. 'Save Changes and Discard Changes buttons'),
+            # keeping single multi-word labels like 'Save and Continue button' intact.
+            parts = (
+                re.split(r"\s+(?:and|&)\s+", raw_phrase, flags=re.IGNORECASE)
+                if is_plural_noun
+                else [raw_phrase]
+            )
+            for part in parts:
+                words = [w.strip(".,:;!?") for w in part.split() if w.strip(".,:;!?")]
+                while words and words[0].lower() in _LEADING_BUTTON_MODIFIERS:
+                    words.pop(0)
+                while words and words[-1].lower() in _TRAILING_BUTTON_MODIFIERS:
+                    words.pop()
+                if not words:
+                    continue
+                tail_lower = words[-1].lower()
+                if tail_lower in _NON_BUTTON_CONTROL_NOUNS or tail_lower in _GENERIC_PROSE_NON_BUTTON_WORDS:
+                    continue
+                if all(w.lower() in excluded_all for w in words):
+                    continue
+                if noun_used not in {"button", "buttons", "btn", "btns"}:
+                    if any(w.lower() in _NON_BUTTON_CONTROL_NOUNS for w in words):
+                        continue
+                    # Ignore generic lowercase control descriptors like 'Check submit control behavior'
+                    # while preserving real capitalized targets like 'Export control' or 'primary Login action'.
+                    if all(w[0].islower() for w in words if w) and words[-1].lower() in _LOWERCASE_AMBIGUOUS_CONTROL_WORDS:
+                        continue
+                _add(" ".join(words))
+
+    return tuple(targets)
+
+
+def _extract_checkbox_ordinal_states(prose_lower: str) -> tuple[tuple[tuple[int | None, bool | None], ...], bool]:
+    """Pair each checkbox ordinal deterministically with its intended state; flag ambiguity safely."""
+    if not _CHECKBOX_RE.search(prose_lower):
+        return (), False
+
+    if _AMBIGUOUS_CB_RE.search(prose_lower):
+        return (), True
+
+    clauses = [c.strip() for c in re.split(r"[.;\n,]+", prose_lower) if c.strip()]
+    pairs_by_ord: dict[int | None, bool | None] = {}
+    is_ambiguous = False
+
+    def _record(ord_num: int | None, state_val: bool) -> None:
+        nonlocal is_ambiguous
+        if ord_num in pairs_by_ord and pairs_by_ord[ord_num] is not None and pairs_by_ord[ord_num] != state_val:
+            is_ambiguous = True
+            return
+        pairs_by_ord[ord_num] = state_val
+
+    for clause in clauses:
+        if not _CHECKBOX_RE.search(clause):
+            continue
+        if _AMBIGUOUS_CB_RE.search(clause):
+            return (), True
+
+        ord_matches = list(_CHECKBOX_ORDINAL_RE.finditer(clause))
+        state_matches = list(_CLAUSE_CB_STATE_RE.finditer(clause))
+
+        if not ord_matches:
+            distinct_states = {
+                False if ("unchecked" in m.group(0) or "not checked" in m.group(0)) else True
+                for m in state_matches
+            }
+            if len(distinct_states) > 1:
+                return (), True
+            if len(distinct_states) == 1:
+                _record(None, next(iter(distinct_states)))
+            elif None not in pairs_by_ord:
+                pairs_by_ord[None] = None
+            continue
+
+        consumed_state_idxs: set[int] = set()
+        pending_conjunction_ords: list[int] = []
+
+        for idx, om in enumerate(ord_matches):
+            ord_num = int(om.group(1))
+            next_ord_start = ord_matches[idx + 1].start() if idx + 1 < len(ord_matches) else len(clause)
+
+            between = clause[om.end() : next_ord_start]
+            forward_states = [
+                (si, sm)
+                for si, sm in enumerate(state_matches)
+                if si not in consumed_state_idxs and om.end() <= sm.start() < next_ord_start
+            ]
+
+            if forward_states:
+                distinct_vals = {
+                    False if ("unchecked" in sm.group(0) or "not checked" in sm.group(0)) else True
+                    for _, sm in forward_states
+                }
+                if len(distinct_vals) > 1:
+                    return (), True
+                resolved_state = next(iter(distinct_vals))
+                for si, _ in forward_states:
+                    consumed_state_idxs.add(si)
+                for p_ord in pending_conjunction_ords:
+                    _record(p_ord, resolved_state)
+                pending_conjunction_ords.clear()
+                _record(ord_num, resolved_state)
+                continue
+
+            # Pure conjunction connecting to next ordinal (e.g. "checkbox 1 and checkbox 2 are checked")
+            if idx + 1 < len(ord_matches) and re.fullmatch(r"\s*(?:and|&|both)\s*", between):
+                pending_conjunction_ords.append(ord_num)
+                continue
+
+            # No forward state and not a conjunction chain: flush pending unknowns safely.
+            for p_ord in pending_conjunction_ords:
+                pairs_by_ord.setdefault(p_ord, None)
+            pending_conjunction_ords.clear()
+
+            # Check lookbehind ONLY before this ordinal and AFTER any previously consumed state/ordinal.
+            prev_ord_end = ord_matches[idx - 1].end() if idx > 0 else 0
+            last_consumed_end = max(
+                (state_matches[si].end() for si in consumed_state_idxs if state_matches[si].end() <= om.start()),
+                default=0,
+            )
+            bound_start = max(prev_ord_end, last_consumed_end)
+            backward_states = [
+                (si, sm)
+                for si, sm in enumerate(state_matches)
+                if si not in consumed_state_idxs and bound_start <= sm.start() and sm.end() <= om.start()
+            ]
+            if backward_states:
+                distinct_vals = {
+                    False if ("unchecked" in sm.group(0) or "not checked" in sm.group(0)) else True
+                    for _, sm in backward_states
+                }
+                if len(distinct_vals) > 1:
+                    return (), True
+                si, _ = backward_states[-1]
+                consumed_state_idxs.add(si)
+                _record(ord_num, next(iter(distinct_vals)))
+            else:
+                pairs_by_ord.setdefault(ord_num, None)
+
+        for p_ord in pending_conjunction_ords:
+            pairs_by_ord.setdefault(p_ord, None)
+
+    return tuple((ord_num, state_val) for ord_num, state_val in pairs_by_ord.items()), is_ambiguous
+
+
+def _extract_field_bound_attributes(
+    test_case: TestCase | Any,
+    known_field_names: set[str],
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Extract input `type` and `placeholder` expectations bound to their specific field names."""
+    field_types: dict[str, set[str]] = {}
+    field_placeholders: dict[str, set[str]] = {}
+
+    # Gather field names known from exploration plus any [name='...'] selector in the test case.
+    candidate_names = {n.strip().lower() for n in known_field_names if n and n.strip()}
+    for hint in (getattr(test_case, "locator_hints", None) or []):
+        for nm in _NAME_ATTR_RE.findall(str(hint or "")):
+            if nm.strip():
+                candidate_names.add(nm.strip().lower())
+
+    for ref in (getattr(test_case, "referenced_elements", None) or []):
+        toks = extract_meaningful_tokens(str(ref or ""))
+        for tok in toks:
+            if tok not in _BOILERPLATE_TOKENS and len(tok) >= 2:
+                candidate_names.add(tok)
+
+    def _fields_in_text(txt: str) -> set[str]:
+        found: set[str] = set()
+        low = txt.lower()
+        for nm in _NAME_ATTR_RE.findall(txt):
+            if nm.strip():
+                found.add(nm.strip().lower())
+        for fname in candidate_names:
+            if re.search(rf"\b{re.escape(fname)}\b", low):
+                found.add(fname)
+        return found
+
+    lines = [
+        *[str(s or "") for s in (getattr(test_case, "steps", None) or [])],
+        str(getattr(test_case, "expected_result", "") or ""),
+    ]
+    for line in lines:
+        # Split into sub-clauses so multi-field assertions ("username type=text and password type=password")
+        # bind each attribute strictly to its own field rather than cross-contaminating.
+        subclauses = [c.strip() for c in re.split(r"[.;]+|\s+and\s+|\s*,\s*", line) if c.strip()]
+        line_fields = _fields_in_text(line)
+        for sub in subclauses:
+            sub_fields = _fields_in_text(sub)
+            target_fields = sub_fields if sub_fields else (line_fields if len(line_fields) == 1 else set())
+            if len(target_fields) != 1:
+                continue
+            fname = next(iter(target_fields))
+            for tp in _extract_input_type_values(sub):
+                field_types.setdefault(fname, set()).add(tp)
+            for ph in _extract_placeholder_values(sub):
+                field_placeholders.setdefault(fname, set()).add(ph)
+
+    return field_types, field_placeholders
+
+
+@dataclass(frozen=True)
+class SemanticConstraints:
+    """Captured semantic intent of a TestCase to forbid weakening during regeneration."""
+
+    page_url: str | None
+    category: str
+    explicit_heading_tags: tuple[str, ...]
+    requires_masked_password: bool
+    requires_required_true: bool
+    requires_required_false: bool
+    requires_placeholder: bool
+    expected_placeholder_values: tuple[str, ...]
+    expected_input_types: tuple[str, ...]
+    disabled_states: tuple[str, ...]
+    checkbox_states: tuple[tuple[int | None, bool | None], ...]
+    ambiguous_checkbox: bool
+    requires_link_navigation: bool
+    requires_button_assertion: bool
+    expected_button_targets: tuple[str, ...]
+    referenced_elements: tuple[str, ...]
+    objective_tokens: tuple[str, ...]
+
+
+def extract_semantic_constraints(test_case: TestCase | Any) -> SemanticConstraints:
+    """Extract objective, attribute, tag-level, and behavioral constraints from a TestCase."""
+    title = str(getattr(test_case, "title", "") or "")
+    desc = str(getattr(test_case, "description", "") or "")
+    steps = [str(s or "") for s in (getattr(test_case, "steps", []) or [])]
+    expected = str(getattr(test_case, "expected_result", "") or "")
+    locator_hints = [str(h or "") for h in (getattr(test_case, "locator_hints", []) or [])]
+    refs = [str(r or "").strip() for r in (getattr(test_case, "referenced_elements", []) or []) if r and str(r).strip()]
+
+    # Derive behavioral/attribute constraints strictly from actionable fields (title, steps, expected),
+    # never from explanatory `description` prose.
+    actionable_prose = " ".join([title, *steps, expected])
+    actionable_lower = actionable_prose.lower()
+
+    tags = tuple(sorted({f"h{m}" for m in _EXPLICIT_HEADING_TAG_RE.findall(actionable_prose)}))
+    masked = bool(_MASKED_FIELD_RE.search(actionable_prose))
+
+    # Track 'not required'/'optional' independently from positive 'required' in multi-field tests.
+    req_false = bool(_NOT_REQUIRED_ATTR_RE.search(actionable_lower))
+    cleaned_for_req = _NOT_REQUIRED_ATTR_RE.sub(" ", actionable_lower)
+    req_true = bool(_REQUIRED_ATTR_RE.search(cleaned_for_req))
+
+    req_placeholder = "placeholder" in actionable_lower
+    placeholder_vals = _extract_placeholder_values(actionable_prose)
+    input_types = _extract_input_type_values(actionable_prose)
+    disabled_states = _extract_disabled_states(actionable_prose)
+    cb_pairs, ambiguous_cb = _extract_checkbox_ordinal_states(actionable_lower)
+
+    # Detect link-click navigation intent even if initial step compilation blocked on missing locator.
+    has_click_link_step = any(_CLICK_LINK_RE.search(s.lower()) for s in steps)
+    has_nav_link_intent = has_click_link_step or (
+        str(getattr(test_case, "category", "") or "") == "navigation"
+        and any(re.search(r"\b(?:click|follow|activate|select)\b", s.lower()) for s in steps)
+    )
+
+    has_button_intent = bool(
+        any(_BUTTON_RE.search(s.lower()) for s in steps)
+        or _BUTTON_RE.search(expected.lower())
+        or _BUTTON_RE.search(title.lower())
+    )
+    button_targets = _extract_button_targets_from_test(title, steps, expected, locator_hints)
+
+    cleaned_refs: list[str] = []
+    for ref in refs:
+        toks = extract_meaningful_tokens(ref)
+        if toks and not toks.issubset(_BOILERPLATE_TOKENS):
+            cleaned_refs.append(ref)
+
+    obj_stopwords = {
+        "verify",
+        "check",
+        "test",
+        "confirm",
+        "ensure",
+        "page",
+        "loads",
+        "visible",
+        "exists",
+        "displays",
+        "correctly",
+        "properly",
+        "expected",
+    }
+    obj_tokens = tuple(
+        sorted(
+            tok
+            for tok in extract_meaningful_tokens(f"{title} {desc}")
+            if tok not in obj_stopwords
+        )
+    )
+    return SemanticConstraints(
+        page_url=getattr(test_case, "page_url", None),
+        category=str(getattr(test_case, "category", "") or ""),
+        explicit_heading_tags=tags,
+        requires_masked_password=masked,
+        requires_required_true=req_true,
+        requires_required_false=req_false,
+        requires_placeholder=req_placeholder,
+        expected_placeholder_values=placeholder_vals,
+        expected_input_types=input_types,
+        disabled_states=disabled_states,
+        checkbox_states=cb_pairs,
+        ambiguous_checkbox=ambiguous_cb,
+        requires_link_navigation=has_nav_link_intent,
+        requires_button_assertion=has_button_intent,
+        expected_button_targets=button_targets,
+        referenced_elements=tuple(dict.fromkeys(cleaned_refs)),
+        objective_tokens=obj_tokens,
+    )
+
+
+def validate_regenerated_intent_preserved(
+    original_tc: TestCase,
+    candidate_tc: TestCase,
+    exploration: WebsiteExploration,
+    *,
+    inspected_urls: dict[str, str],
+    exact_lower: set[str],
+    evidence_tokens: set[str],
+) -> tuple[bool, str | None]:
+    """Verify regenerated TestCase preserves the original objective, actions, assertions, and constraints."""
+    orig_page = normalized_url_key(original_tc.page_url) if original_tc.page_url else None
+    cand_page = normalized_url_key(candidate_tc.page_url) if candidate_tc.page_url else None
+    if orig_page != cand_page:
+        return False, "Regenerated test changed target page_url from original test."
+    if candidate_tc.category != original_tc.category:
+        return False, "Regenerated test changed category from original test."
+
+    orig_c = extract_semantic_constraints(original_tc)
+    cand_c = extract_semantic_constraints(candidate_tc)
+
+    cand_exec_prose = " ".join(
+        [
+            *[str(s or "") for s in candidate_tc.steps],
+            str(candidate_tc.expected_result or ""),
+            *[str(h or "") for h in candidate_tc.locator_hints],
+        ]
+    )
+    cand_exec_lower = cand_exec_prose.lower()
+    cand_exec_and_refs_lower = " ".join(
+        [cand_exec_prose, *[str(r or "") for r in candidate_tc.referenced_elements]]
+    ).lower()
+
+    if orig_c.ambiguous_checkbox or cand_c.ambiguous_checkbox:
+        return False, "Checkbox state expectation is ambiguous or contradictory; manual review required."
+
+    if orig_c.explicit_heading_tags:
+        cand_exec_tags = {f"h{m}" for m in _EXPLICIT_HEADING_TAG_RE.findall(cand_exec_prose)}
+        if not set(orig_c.explicit_heading_tags).issubset(cand_exec_tags):
+            return (
+                False,
+                f"Regenerated test dropped explicit heading tag intent {list(orig_c.explicit_heading_tags)}.",
+            )
+
+    if orig_c.requires_masked_password and (
+        not cand_c.requires_masked_password or not _MASKED_FIELD_RE.search(cand_exec_prose)
+    ):
+        return False, "Regenerated test weakened password masking/type='password' intent."
+
+    cand_cleaned_req = _NOT_REQUIRED_ATTR_RE.sub(" ", cand_exec_lower)
+    if orig_c.requires_required_true and (
+        not cand_c.requires_required_true or not _REQUIRED_ATTR_RE.search(cand_cleaned_req)
+    ):
+        return False, "Regenerated test dropped 'required' attribute constraint."
+    if orig_c.requires_required_false and (
+        not cand_c.requires_required_false or not _NOT_REQUIRED_ATTR_RE.search(cand_exec_lower)
+    ):
+        return False, "Regenerated test dropped 'not required' / optional attribute constraint."
+
+    if orig_c.requires_placeholder and (
+        not cand_c.requires_placeholder or "placeholder" not in cand_exec_lower
+    ):
+        return False, "Regenerated test dropped placeholder expectation."
+    if orig_c.expected_placeholder_values:
+        cand_ph_vals = set(_extract_placeholder_values(cand_exec_prose))
+        for ph_val in orig_c.expected_placeholder_values:
+            if ph_val not in cand_ph_vals and ph_val not in cand_exec_lower:
+                return False, f"Regenerated test changed or dropped expected placeholder '{ph_val}'."
+
+    if orig_c.expected_input_types:
+        cand_input_types = set(_extract_input_type_values(cand_exec_prose))
+        if not set(orig_c.expected_input_types).issubset(cand_input_types):
+            return (
+                False,
+                f"Regenerated test altered or dropped expected input type(s) {list(orig_c.expected_input_types)}.",
+            )
+
+    # Per-field attribute binding check prevents swapping types/placeholders between two fields.
+    known_fields: set[str] = set()
+    page_info_for_fields = find_page_info(exploration, original_tc.page_url)
+    if page_info_for_fields is not None:
+        for fld in (getattr(page_info_for_fields, "inputs", None) or []):
+            if fld.name:
+                known_fields.add(fld.name.lower())
+        for frm in page_info_for_fields.forms:
+            for fld in frm.fields:
+                if fld.name:
+                    known_fields.add(fld.name.lower())
+    for frm in exploration.forms:
+        for fld in frm.fields:
+            if fld.name:
+                known_fields.add(fld.name.lower())
+
+    orig_field_types, orig_field_phs = _extract_field_bound_attributes(original_tc, known_fields)
+    cand_field_types, cand_field_phs = _extract_field_bound_attributes(candidate_tc, known_fields)
+    for fname, req_types in orig_field_types.items():
+        if not req_types.issubset(cand_field_types.get(fname, set())):
+            return (
+                False,
+                f"Regenerated test swapped or altered expected type(s) for field '{fname}'.",
+            )
+    for fname, req_phs in orig_field_phs.items():
+        if not req_phs.issubset(cand_field_phs.get(fname, set())):
+            return (
+                False,
+                f"Regenerated test swapped or altered expected placeholder(s) for field '{fname}'.",
+            )
+
+    if orig_c.disabled_states:
+        cand_dis_states = set(_extract_disabled_states(cand_exec_prose))
+        if not set(orig_c.disabled_states).issubset(cand_dis_states):
+            return (
+                False,
+                f"Regenerated test altered or dropped disabled/enabled expectation {list(orig_c.disabled_states)}.",
+            )
+
+    if orig_c.checkbox_states:
+        cand_cb_states, cand_cb_amb = _extract_checkbox_ordinal_states(cand_exec_lower)
+        if cand_cb_amb:
+            return False, "Regenerated checkbox state phrasing is ambiguous; manual review required."
+        cand_by_ord = {ord_num: st for ord_num, st in cand_cb_states}
+        for ord_num, expected_state in orig_c.checkbox_states:
+            if expected_state is None:
+                continue
+            if ord_num is not None:
+                if cand_by_ord.get(ord_num) != expected_state:
+                    return (
+                        False,
+                        f"Regenerated test altered or dropped checkbox {ord_num} expected state.",
+                    )
+            else:
+                if not any(st == expected_state for _, st in cand_cb_states):
+                    return False, "Regenerated test altered or dropped checkbox default state expectation."
+
+    # Preserve original button targets (from prose/selectors plus matching exploration button labels
+    # across the source page, top-level fallback, and any navigated destination pages).
+    observed_btn_labels: set[str] = set()
+    btn_pages: list[PageInfo] = []
+    if page_info_for_fields is not None:
+        btn_pages.append(page_info_for_fields)
+    compiled_steps_for_nav = compile_test_case_steps(
+        original_tc,
+        exploration,
+        inspected_urls=inspected_urls,
+        exact_lower=exact_lower,
+        evidence_tokens=evidence_tokens,
+        resolved_page_url=original_tc.page_url,
+    )
+    for st in compiled_steps_for_nav:
+        if st.action in {"navigate", "navigate_link"} and st.expected_url:
+            dest_p = find_page_info(exploration, st.expected_url)
+            if dest_p is not None:
+                btn_pages.append(dest_p)
+    for pg in btn_pages:
+        for b in pg.buttons:
+            if b.text:
+                observed_btn_labels.add(b.text.strip().lower())
+        for frm in pg.forms:
+            if frm.submit_button_label:
+                observed_btn_labels.add(frm.submit_button_label.strip().lower())
+    for b in exploration.buttons:
+        if b.text:
+            observed_btn_labels.add(b.text.strip().lower())
+    for frm in exploration.forms:
+        if frm.submit_button_label:
+            observed_btn_labels.add(frm.submit_button_label.strip().lower())
+
+    orig_non_url_text_lower = re.sub(
+        r"https?://\S+",
+        " ",
+        " ".join(
+            [
+                original_tc.title,
+                *original_tc.steps,
+                original_tc.expected_result,
+                *original_tc.referenced_elements,
+            ]
+        ).lower(),
+    )
+    orig_refs_lower = " ".join(str(r or "") for r in original_tc.referenced_elements).lower()
+    expected_btn_targets = set(orig_c.expected_button_targets)
+    orig_has_button_context = orig_c.requires_button_assertion or any(
+        kw in orig_non_url_text_lower or kw in " ".join(original_tc.locator_hints).lower()
+        for kw in ("button", "btn", "control", "action", "cta", "type='submit'", 'type="submit"')
+    )
+    if orig_has_button_context:
+        # When explicit button targets are already parsed from prose/selectors, only augment from
+        # explicit referenced_elements (avoid matching unrelated words or URL paths like /login).
+        # When none were parsed explicitly, match observed labels against URL-stripped prose.
+        search_scope = orig_refs_lower if expected_btn_targets else orig_non_url_text_lower
+        for lbl in observed_btn_labels:
+            if lbl and _button_target_in_text(lbl, search_scope):
+                expected_btn_targets.add(lbl)
+
+    if expected_btn_targets:
+        orig_exec_btn_targets = set(
+            _extract_button_targets_from_test(
+                "",
+                original_tc.steps,
+                original_tc.expected_result,
+                original_tc.locator_hints,
+            )
+        )
+        cand_all_btn_targets = set(cand_c.expected_button_targets)
+        cand_exec_btn_targets = set(
+            _extract_button_targets_from_test(
+                "",
+                candidate_tc.steps,
+                candidate_tc.expected_result,
+                candidate_tc.locator_hints,
+            )
+        )
+        cand_sel_btn_labels = set(_extract_button_selector_labels(candidate_tc.locator_hints))
+
+        for btn_tgt in expected_btn_targets:
+            # 1. If the candidate supplies explicit labeled button selectors (e.g. button:has-text('Cancel')),
+            #    none of the original button targets may be replaced with an unrelated selector label.
+            if cand_sel_btn_labels and not any(
+                btn_tgt == sl or _button_target_in_text(btn_tgt, sl) for sl in cand_sel_btn_labels
+            ):
+                return (
+                    False,
+                    f"Regenerated test selector substituted or dropped original button target '{btn_tgt}'.",
+                )
+
+            # 2. Candidate's own button-targeted assertions/controls must identify this original target
+            #    (never accept an unrelated prose mention like 'Cancel button on Login form').
+            if btn_tgt in orig_exec_btn_targets:
+                matched_btn = any(
+                    btn_tgt == ct or _button_target_in_text(btn_tgt, ct)
+                    for ct in (cand_exec_btn_targets | cand_sel_btn_labels)
+                )
+            elif btn_tgt in orig_c.expected_button_targets:
+                matched_btn = any(
+                    btn_tgt == ct or _button_target_in_text(btn_tgt, ct)
+                    for ct in (cand_all_btn_targets | cand_sel_btn_labels)
+                )
+            else:
+                # Target inferred only from observed exploration label + button context.
+                matched_btn = (
+                    any(btn_tgt == ct or _button_target_in_text(btn_tgt, ct) for ct in (cand_all_btn_targets | cand_sel_btn_labels))
+                    or (
+                        not cand_sel_btn_labels
+                        and (not cand_all_btn_targets)
+                        and _button_target_in_text(btn_tgt, cand_exec_and_refs_lower)
+                    )
+                )
+            if not matched_btn:
+                return (
+                    False,
+                    f"Regenerated test substituted or dropped original button target '{btn_tgt}'.",
+                )
+
+    # Check compiled action sequence & attribute assertion flags.
+    orig_compiled = compiled_steps_for_nav
+    cand_compiled = compile_test_case_steps(
+        candidate_tc,
+        exploration,
+        inspected_urls=inspected_urls,
+        exact_lower=exact_lower,
+        evidence_tokens=evidence_tokens,
+        resolved_page_url=candidate_tc.page_url,
+    )
+
+    cand_actions = [s.action for s in cand_compiled if s.action not in {"navigate"}]
+    if orig_c.requires_link_navigation and "navigate_link" not in cand_actions:
+        return (
+            False,
+            "Regenerated test replaced link-click navigation with direct URL navigation or dropped link click.",
+        )
+
+    if orig_c.requires_button_assertion:
+        cand_has_btn_step = any(
+            s.action == "assert_button_visible"
+            or (s.action == "blocked_ambiguous" and _BUTTON_RE.search((s.instruction or "").lower()))
+            for s in cand_compiled
+        )
+        if not cand_has_btn_step:
+            return False, "Regenerated test dropped original button action/visibility check."
+
+    orig_actions = [s.action for s in orig_compiled if s.action not in {"navigate", "blocked_ambiguous", "blocked_safety"}]
+    for act in orig_actions:
+        if act not in cand_actions:
+            return False, f"Regenerated test dropped original action '{act}'."
+
+    if any(s.check_type for s in orig_compiled) and not any(s.check_type for s in cand_compiled):
+        return False, "Regenerated test dropped input type attribute verification."
+    if any(s.check_required for s in orig_compiled) and not any(s.check_required for s in cand_compiled):
+        return False, "Regenerated test dropped input required verification."
+    if any(s.check_not_required for s in orig_compiled) and not any(s.check_not_required for s in cand_compiled):
+        return False, "Regenerated test dropped input not-required verification."
+
+    # Preserve all non-boilerplate original referenced target controls.
+    if orig_c.referenced_elements:
+        cand_ref_haystack = " ".join(
+            [
+                *[str(r or "") for r in candidate_tc.referenced_elements],
+                cand_exec_prose,
+            ]
+        )
+        cand_ref_lower = cand_ref_haystack.lower()
+        cand_ref_tokens = extract_meaningful_tokens(cand_ref_haystack)
+        for ref in orig_c.referenced_elements:
+            ref_low = ref.lower()
+            ref_toks = extract_meaningful_tokens(ref)
+            if ref_low not in cand_ref_lower and not ref_toks.issubset(cand_ref_tokens):
+                return False, f"Regenerated test dropped original referenced element '{ref}'."
+
+    # Compare structured required assertions.
+    orig_req = extract_required_assertions(
+        original_tc,
+        exploration,
+        compiled_steps=orig_compiled,
+        inspected_urls=inspected_urls,
+        initial_page_url=original_tc.page_url,
+    )
+    cand_req = extract_required_assertions(
+        candidate_tc,
+        exploration,
+        compiled_steps=cand_compiled,
+        inspected_urls=inspected_urls,
+        initial_page_url=candidate_tc.page_url,
+    )
+    for req in orig_req:
+        if req.kind == "unsupported":
+            continue
+        matched = any(
+            cr.kind == req.kind
+            and (not req.target_terms or set(t.lower() for t in req.target_terms).issubset({t.lower() for t in cr.target_terms}))
+            and (req.ordinal is None or cr.ordinal == req.ordinal)
+            and (req.expected_url is None or normalized_url_key(cr.expected_url or "") == normalized_url_key(req.expected_url))
+            for cr in cand_req
+        )
+        if not matched:
+            return False, f"Regenerated test omitted original expected assertion: {req.description}"
+
+    # Verify core objective keywords from original title/description remain reflected.
+    if orig_c.objective_tokens:
+        cand_hay = extract_meaningful_tokens(
+            f"{candidate_tc.title} {candidate_tc.description} {' '.join(candidate_tc.steps)} {candidate_tc.expected_result}"
+        )
+        overlap = set(orig_c.objective_tokens) & cand_hay
+        min_required = 1 if len(orig_c.objective_tokens) <= 2 else max(2, len(orig_c.objective_tokens) // 2)
+        if len(overlap) < min_required:
+            return False, "Regenerated test drifted from original test title/objective."
+
+    return True, None
+
+
+def repair_test_case_from_explicit_dom(
+    test_case: TestCase,
+    exploration: WebsiteExploration,
+    *,
+    inspected_urls: dict[str, str],
+    exact_lower: set[str],
+    evidence_tokens: set[str],
+) -> tuple[TestCase, bool, str | None]:
+    """Deterministically repair stale selectors using explicit_dom without weakening test intent.
+
+    Returns (resulting_test_case, repaired_to_executable, note_reason).
+    """
+    if not test_case.page_url or normalized_url_key(test_case.page_url) not in inspected_urls:
+        return test_case, False, "Target page_url is not among inspected pages."
+
+    constraints = extract_semantic_constraints(test_case)
+    # Never auto-rewrite tests whose original prose explicitly required a specific h1..h6 tag.
+    candidate_locators: list[str] = []
+    changed = False
+
+    def _quote_arg(val: str) -> str:
+        safe = val.replace("'", "\\'")
+        return f"'{safe}'"
+
+    for raw_hint in test_case.locator_hints:
+        cleaned = raw_hint.strip()
+        if not cleaned:
+            continue
+
+        # Check heading selectors
+        req_tag = extract_heading_selector_tag(cleaned)
+        is_role_h, role_name, _, _ = parse_role_heading_selector(cleaned)
+        if req_tag or is_role_h:
+            has_text_m = _HAS_TEXT_RE.search(cleaned)
+            target_txt = role_name or (" ".join(has_text_m.group(1).split()).strip() if has_text_m else None)
+            # Determine target page (consider navigation destination if this test clicks a link)
+            compiled_tmp = compile_test_case_steps(
+                test_case,
+                exploration,
+                inspected_urls=inspected_urls,
+                exact_lower=exact_lower,
+                evidence_tokens=evidence_tokens,
+                resolved_page_url=test_case.page_url,
+            )
+            dest_url = test_case.page_url
+            for st in compiled_tmp:
+                if st.action in {"navigate", "navigate_link"} and st.expected_url:
+                    dest_url = st.expected_url
+            dest_page = find_page_info(exploration, dest_url)
+            page_h_items = list(dest_page.heading_items) if dest_page else []
+
+            if target_txt and not constraints.explicit_heading_tags:
+                t_low = target_txt.lower()
+                matches = [
+                    h
+                    for h in page_h_items
+                    if (h.accessible_name or h.text).strip().lower() == t_low or h.text.strip().lower() == t_low
+                ]
+                if len(matches) == 1:
+                    h_match = matches[0]
+                    if h_match.tag_evidence == "explicit_dom" and h_match.tag:
+                        repaired_sel = f"{h_match.tag}:has-text({_quote_arg(h_match.text)})"
+                        if repaired_sel != cleaned:
+                            changed = True
+                        candidate_locators.append(repaired_sel)
+                        continue
+                    if h_match.accessible_name_evidence == "explicit_dom" and h_match.accessible_name:
+                        repaired_sel = f"role=heading[name={_quote_arg(h_match.accessible_name)}]"
+                        if repaired_sel != cleaned:
+                            changed = True
+                        candidate_locators.append(repaired_sel)
+                        continue
+            candidate_locators.append(cleaned)
+            continue
+
+        # Check submit input selector when DOM actually uses explicit_dom <button type='submit'>
+        if cleaned.lower().startswith("input[type='submit']") or cleaned.lower().startswith('input[type="submit"]'):
+            dest_page = find_page_info(exploration, test_case.page_url)
+            explicit_submit_btns = [
+                b
+                for b in (dest_page.buttons if dest_page else [])
+                if b.tag == "button"
+                and b.tag_evidence == "explicit_dom"
+                and b.button_type == "submit"
+                and b.button_type_evidence == "explicit_dom"
+            ]
+            if len(explicit_submit_btns) == 1 and "input" not in test_case.expected_result.lower():
+                repaired_btn = "button[type='submit']"
+                changed = True
+                candidate_locators.append(repaired_btn)
+                continue
+
+        candidate_locators.append(cleaned)
+
+    if not candidate_locators and not constraints.explicit_heading_tags:
+        joined_heading_prose = " ".join(
+            [test_case.title, *test_case.steps, test_case.expected_result, *test_case.referenced_elements]
+        ).lower()
+        if "heading" in joined_heading_prose or "title" in joined_heading_prose:
+            target_page = find_page_info(exploration, test_case.page_url)
+            if target_page and target_page.heading_items:
+                matched_headings = [
+                    h
+                    for h in target_page.heading_items
+                    if (h.accessible_name and h.accessible_name.lower() in joined_heading_prose)
+                    or (h.text and h.text.lower() in joined_heading_prose)
+                ]
+                # Deduplicate identical text/name pairs before checking ambiguity
+                if len(matched_headings) == 1:
+                    h_only = matched_headings[0]
+                    if h_only.tag_evidence == "explicit_dom" and h_only.tag:
+                        candidate_locators.append(f"{h_only.tag}:has-text({_quote_arg(h_only.text)})")
+                        changed = True
+                    elif h_only.accessible_name_evidence == "explicit_dom" and h_only.accessible_name:
+                        candidate_locators.append(f"role=heading[name={_quote_arg(h_only.accessible_name)}]")
+                        changed = True
+
+    repaired_candidate = test_case.model_copy(
+        update={
+            "locator_hints": list(dict.fromkeys(candidate_locators)),
+            "execution_readiness": "deterministic_executable",
+            "manual_review_required": False,
+            "manual_review_reason": None,
+            "verification_status": "proposed",
+        }
+    )
+
+    intent_ok, intent_err = validate_regenerated_intent_preserved(
+        test_case,
+        repaired_candidate,
+        exploration,
+        inspected_urls=inspected_urls,
+        exact_lower=exact_lower,
+        evidence_tokens=evidence_tokens,
+    )
+    if not intent_ok:
+        preserved = test_case.model_copy(
+            update={
+                "execution_readiness": "manual_review_required",
+                "manual_review_required": True,
+                "manual_review_reason": intent_err or "Original test intent could not be preserved automatically.",
+            }
+        )
+        return preserved, False, intent_err
+
+    page_exact, page_tokens = build_page_evidence_index(exploration, repaired_candidate.page_url)
+    # Use page-scoped grounding for non-navigation elements plus inspected_urls.
+    grounded_locators = extract_grounded_selectors(
+        repaired_candidate.locator_hints,
+        exact_lower=page_exact | set(inspected_urls.keys()) | exact_lower,
+        evidence_tokens=page_tokens | evidence_tokens,
+    )
+    if len(grounded_locators) != len(repaired_candidate.locator_hints):
+        reason = "One or more locators lacked explicit exploration evidence on target page."
+        return (
+            test_case.model_copy(
+                update={
+                    "execution_readiness": "manual_review_required",
+                    "manual_review_required": True,
+                    "manual_review_reason": reason,
+                }
+            ),
+            False,
+            reason,
+        )
+
+    is_ready, readiness_reasons = assess_deterministic_readiness(
+        repaired_candidate,
+        exploration,
+        inspected_urls=inspected_urls,
+        exact_lower=exact_lower,
+        evidence_tokens=evidence_tokens,
+        resolved_page_url=repaired_candidate.page_url,
+    )
+    if is_ready:
+        return repaired_candidate, True, ("Repaired selector using explicit_dom evidence." if changed else "Verified deterministic readiness.")
+
+    reason = " ".join(readiness_reasons)[:500] or "Insufficient explicit_dom evidence for deterministic execution."
+    return (
+        test_case.model_copy(
+            update={
+                "execution_readiness": "manual_review_required",
+                "manual_review_required": True,
+                "manual_review_reason": reason,
+            }
+        ),
+        False,
+        reason,
+    )

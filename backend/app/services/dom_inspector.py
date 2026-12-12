@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 import sys
 import time
 from typing import Any
@@ -128,16 +129,86 @@ _DOM_EXTRACT_JS = """(limits) => {
 
     const pageTitle = cleanText(document.title, 220);
 
-    // 1. Real HTML headings only (h1..h6) — never <title> or banner divs.
+    const shadowRootHasHeading = (root) => {
+        const allNodes = Array.from(root.querySelectorAll("*"));
+        for (const node of allNodes) {
+            if (node && node.shadowRoot) {
+                if (node.shadowRoot.querySelector("h1, h2, h3, h4, h5, h6, [role='heading']")) {
+                    return true;
+                }
+                if (shadowRootHasHeading(node.shadowRoot)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    const hasShadowHeadings = shadowRootHasHeading(document);
+
+    // 1. Real HTML headings (h1..h6) and ARIA headings ([role="heading"]) — never <title> or banner divs.
     const headings = [];
-    for (const el of Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6"))) {
-        if (headings.length >= limits.headings) break;
-        if (!isVisible(el)) continue;
-        const text = cleanText(el.innerText || el.textContent, 240);
-        if (!text) continue;
+    const headingEls = Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6, [role='heading']"));
+    for (let domIdx = 0; domIdx < headingEls.length && headings.length < limits.headings; domIdx++) {
+        const el = headingEls[domIdx];
+        const vis = isVisible(el);
+        if (!vis) continue;
+
+        const elemTag = el.tagName.toLowerCase();
+        const isNativeHeading = /^h[1-6]$/.test(elemTag);
+        const roleAttr = readExplicitAttr(el, "role", true, 60);
+        const isAriaHeading = roleAttr === "heading";
+        const nativeLevel = isNativeHeading ? parseInt(elemTag.slice(1), 10) : null;
+        const rawAriaLevel = readExplicitAttr(el, "aria-level", true, 16);
+        let parsedAriaLevel = nativeLevel;
+        if (rawAriaLevel && /^[1-6]$/.test(rawAriaLevel)) {
+            parsedAriaLevel = parseInt(rawAriaLevel, 10);
+        }
+
+        const ariaLabel = readExplicitAttr(el, "aria-label", false, 240);
+        const labelledbyRaw = readExplicitAttr(el, "aria-labelledby", false, 240);
+        let labelledbyAllResolved = true;
+        let labelledbyText = null;
+        if (labelledbyRaw !== null) {
+            const ids = labelledbyRaw.split(/\\s+/).filter(Boolean);
+            if (ids.length === 0) {
+                labelledbyAllResolved = false;
+            } else {
+                const parts = [];
+                for (const refId of ids) {
+                    const targetEl = document.getElementById(refId);
+                    if (!targetEl) {
+                        labelledbyAllResolved = false;
+                        break;
+                    }
+                    const refText = cleanText(targetEl.textContent, 200);
+                    if (!refText) {
+                        labelledbyAllResolved = false;
+                        break;
+                    }
+                    parts.push(refText);
+                }
+                if (labelledbyAllResolved && parts.length > 0) {
+                    labelledbyText = cleanText(parts.join(" "), 240);
+                }
+            }
+        }
+
+        const rawText = cleanText(el.innerText || el.textContent, 240);
+        const fallbackLabel = ariaLabel || (labelledbyAllResolved ? labelledbyText : null) || rawText;
+        if (!fallbackLabel && labelledbyRaw === null) continue;
+
         headings.push({
-            text,
-            tag: el.tagName.toLowerCase(),
+            dom_index: domIdx,
+            text: fallbackLabel || rawText || "",
+            tag: isNativeHeading ? elemTag : null,
+            element_tag: elemTag,
+            is_aria_heading: isAriaHeading,
+            aria_level: parsedAriaLevel,
+            aria_label: ariaLabel,
+            has_aria_labelledby: labelledbyRaw !== null,
+            aria_labelledby_all_resolved: labelledbyAllResolved,
+            labelledby_text: labelledbyText,
+            visible: true,
         });
     }
 
@@ -280,6 +351,8 @@ _DOM_EXTRACT_JS = """(limits) => {
     return {
         title: pageTitle,
         headings,
+        total_heading_elements: headingEls.length,
+        has_shadow_headings: hasShadowHeadings,
         checkboxes,
         forms,
         inputs: standaloneInputs,
@@ -392,6 +465,201 @@ def _select_approved_pages(
     return approved_urls, approved_keys, skipped_or_blocked
 
 
+_ARIA_HEADING_LEVEL_RE = re.compile(r"^\[level=([1-6])\]$")
+
+
+def parse_heading_aria_snapshot(raw_snapshot: object) -> tuple[str | None, int | None]:
+    """Deterministically parse a single-element Playwright Locator.aria_snapshot() string for role=heading.
+
+    Handles single-quoted YAML scalars ('...' with '' escapes), double-quoted Playwright names
+    ("..." with \\", \\\\, \\n, \\r, \\t), colons, Unicode, optional [level=1..6], and indented children.
+    Fails closed returning (None, None) on any unexpected or unsupported format.
+    """
+    if not isinstance(raw_snapshot, str):
+        return None, None
+    lines = [line for line in raw_snapshot.splitlines() if line.strip()]
+    if not lines:
+        return None, None
+
+    first_line = lines[0].rstrip()
+    if not first_line.startswith("- "):
+        return None, None
+    # Reject multi-root snapshots: every child line must be indented under the first heading item.
+    for extra in lines[1:]:
+        if not extra.startswith("  "):
+            return None, None
+
+    rest = first_line[2:].strip()
+    if not rest:
+        return None, None
+
+    node_spec: str | None = None
+    if rest.startswith("'"):
+        buf: list[str] = []
+        i = 1
+        closed = False
+        while i < len(rest):
+            ch = rest[i]
+            if ch == "'":
+                if i + 1 < len(rest) and rest[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                closed = True
+                i += 1
+                break
+            buf.append(ch)
+            i += 1
+        if not closed:
+            return None, None
+        trailing = rest[i:].strip()
+        if trailing and not trailing.startswith(":"):
+            return None, None
+        node_spec = "".join(buf).strip()
+    else:
+        in_quotes = False
+        escaped = False
+        split_at: int | None = None
+        for idx, ch in enumerate(rest):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_quotes:
+                escaped = True
+                continue
+            if ch == '"':
+                in_quotes = not in_quotes
+                continue
+            if ch == ":" and not in_quotes:
+                if idx + 1 == len(rest) or rest[idx + 1].isspace():
+                    split_at = idx
+                    break
+        if in_quotes or escaped:
+            return None, None
+        node_spec = (rest[:split_at] if split_at is not None else rest).strip()
+
+    if not node_spec or not node_spec.startswith('heading "'):
+        return None, None
+
+    pos = len('heading "')
+    name_chars: list[str] = []
+    name_closed = False
+    while pos < len(node_spec):
+        ch = node_spec[pos]
+        if ch == "\\":
+            if pos + 1 >= len(node_spec):
+                return None, None
+            nxt = node_spec[pos + 1]
+            escape_map = {'"': '"', "\\": "\\", "n": "\n", "r": "\r", "t": "\t"}
+            name_chars.append(escape_map.get(nxt, nxt))
+            pos += 2
+            continue
+        if ch == '"':
+            name_closed = True
+            pos += 1
+            break
+        name_chars.append(ch)
+        pos += 1
+
+    if not name_closed:
+        return None, None
+
+    accessible_name = " ".join("".join(name_chars).split()).strip()
+    if not accessible_name:
+        return None, None
+
+    after_name = node_spec[pos:].strip()
+    level: int | None = None
+    if after_name:
+        lvl_match = _ARIA_HEADING_LEVEL_RE.match(after_name)
+        if not lvl_match:
+            return None, None
+        level = int(lvl_match.group(1))
+
+    return accessible_name, level
+
+
+async def _populate_heading_accessible_names(
+    active_page: Any,
+    raw_dom: dict[str, Any],
+    *,
+    page_timeout_ms: int = 2000,
+) -> None:
+    """Verify each heading's accessible name individually via Locator.aria_snapshot().
+
+    Never assumes innerText == accessible_name, and fails closed when aria-labelledby
+    references any missing/unresolved element ID or when Shadow DOM / heading counts
+    prevent guaranteed index alignment between DOM extraction and Playwright locators.
+    """
+    raw_headings = raw_dom.get("headings")
+    if not isinstance(raw_headings, list):
+        return
+
+    for raw_h in raw_headings[:MAX_DOM_HEADINGS_PER_PAGE]:
+        if isinstance(raw_h, dict):
+            raw_h["accessible_name"] = None
+            raw_h["accessible_name_evidence"] = "unknown"
+            raw_h["accessible_name_source"] = "unknown"
+
+    if raw_dom.get("has_shadow_headings"):
+        logger.warning(
+            "Fail-closed ARIA heading verification: detected open Shadow DOM headings that can misalign locator indices."
+        )
+        return
+
+    locator_fn = getattr(active_page, "locator", None)
+    if not callable(locator_fn):
+        return
+
+    heading_loc = locator_fn("h1, h2, h3, h4, h5, h6, [role='heading']")
+    expected_total = raw_dom.get("total_heading_elements")
+    count_fn = getattr(heading_loc, "count", None)
+    if callable(count_fn) and isinstance(expected_total, int) and not isinstance(expected_total, bool):
+        try:
+            cnt_res = count_fn()
+            actual_total = await cnt_res if inspect.isawaitable(cnt_res) else cnt_res
+            if isinstance(actual_total, int) and actual_total != expected_total:
+                logger.warning(
+                    "Fail-closed ARIA heading verification: locator count (%d) != DOM count (%d).",
+                    actual_total,
+                    expected_total,
+                )
+                return
+        except Exception:
+            return
+
+    snap_timeout = min(page_timeout_ms, 2000)
+    for raw_h in raw_headings[:MAX_DOM_HEADINGS_PER_PAGE]:
+        if not isinstance(raw_h, dict):
+            continue
+        if raw_h.get("has_aria_labelledby") and not raw_h.get("aria_labelledby_all_resolved"):
+            continue
+        dom_idx = raw_h.get("dom_index")
+        if not isinstance(dom_idx, int) or isinstance(dom_idx, bool) or dom_idx < 0:
+            continue
+        try:
+            elem_loc = heading_loc.nth(dom_idx)
+            snap_fn = getattr(elem_loc, "aria_snapshot", None)
+            if not callable(snap_fn):
+                continue
+            snap_res = snap_fn(timeout=snap_timeout)
+            snap_text = await snap_res if inspect.isawaitable(snap_res) else snap_res
+            parsed_name, parsed_level = parse_heading_aria_snapshot(snap_text)
+            if parsed_name:
+                raw_h["accessible_name"] = parsed_name
+                raw_h["accessible_name_evidence"] = "explicit_dom"
+                if raw_h.get("has_aria_labelledby"):
+                    raw_h["accessible_name_source"] = "aria_labelledby"
+                elif raw_h.get("aria_label"):
+                    raw_h["accessible_name_source"] = "aria_label"
+                else:
+                    raw_h["accessible_name_source"] = "aria_snapshot"
+                if raw_h.get("aria_level") is None and parsed_level is not None:
+                    raw_h["aria_level"] = parsed_level
+        except Exception:
+            continue
+
+
 def _convert_dom_payload_to_page(
     *,
     page_url: str,
@@ -404,24 +672,40 @@ def _convert_dom_payload_to_page(
 ) -> PageInfo:
     """Build a PageInfo populated exclusively with explicit_dom browser observations."""
     heading_items: list[HeadingInfo] = []
-    seen_headings: set[tuple[str, str]] = set()
     for raw_h in (raw_dom.get("headings") or [])[:MAX_DOM_HEADINGS_PER_PAGE]:
         if not isinstance(raw_h, dict):
             continue
-        text = " ".join(str(raw_h.get("text") or "").split()).strip()
-        tag = str(raw_h.get("tag") or "").strip().lower()
-        if not text or tag not in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+        raw_text = " ".join(str(raw_h.get("text") or "").split()).strip()
+        acc_name = " ".join(str(raw_h.get("accessible_name") or "").split()).strip() or None
+        acc_ev = str(raw_h.get("accessible_name_evidence") or "unknown").strip().lower()
+        acc_src = str(raw_h.get("accessible_name_source") or "unknown").strip().lower()
+        elem_tag = str(raw_h.get("element_tag") or raw_h.get("tag") or "").strip().lower() or None
+        native_tag = str(raw_h.get("tag") or "").strip().lower()
+        tag_val = native_tag if native_tag in {"h1", "h2", "h3", "h4", "h5", "h6"} else None
+        is_aria = bool(raw_h.get("is_aria_heading", False))
+        raw_lvl = raw_h.get("aria_level")
+        aria_lvl = raw_lvl if isinstance(raw_lvl, int) and not isinstance(raw_lvl, bool) and 1 <= raw_lvl <= 6 else None
+        display_text = raw_text or acc_name or ""
+        if not display_text:
             continue
-        sig = (text.lower(), tag)
-        if sig in seen_headings:
+        if tag_val is None and not is_aria:
             continue
-        seen_headings.add(sig)
         heading_items.append(
             HeadingInfo(
-                text=text,
-                tag=tag,  # type: ignore[arg-type]
+                text=display_text,
+                tag=tag_val,  # type: ignore[arg-type]
+                element_tag=elem_tag,
+                is_aria_heading=is_aria,
+                aria_level=aria_lvl,
+                accessible_name=acc_name if acc_ev == "explicit_dom" else None,
+                accessible_name_evidence="explicit_dom" if (acc_name and acc_ev == "explicit_dom") else "unknown",
+                accessible_name_source=(
+                    acc_src
+                    if (acc_name and acc_ev == "explicit_dom" and acc_src in {"aria_labelledby", "aria_label", "dom_text", "aria_snapshot"})
+                    else "unknown"
+                ),  # type: ignore[arg-type]
                 page_url=page_url,
-                tag_evidence="explicit_dom",
+                tag_evidence="explicit_dom" if tag_val is not None else "unknown",
             )
         )
 
@@ -1076,6 +1360,12 @@ async def _inspect_pages_in_browser(
                     )
                     if not isinstance(raw_dom, dict):
                         raise RuntimeError("DOM extraction returned unexpected non-object payload.")
+
+                    await _populate_heading_accessible_names(
+                        active_page,
+                        raw_dom,
+                        page_timeout_ms=page_timeout_ms,
+                    )
 
                     inspected_pages[target_key] = _convert_dom_payload_to_page(
                         page_url=target_url,

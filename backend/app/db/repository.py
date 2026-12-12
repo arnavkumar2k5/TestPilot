@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -46,6 +46,29 @@ from app.services.test_plan_store import StoredTestPlanRecord
 logger = logging.getLogger(__name__)
 
 
+_UNSET: Any = object()
+
+
+def _to_utc(dt: datetime) -> datetime:
+    """Normalize a datetime to timezone-aware UTC, preserving microsecond precision."""
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _next_monotonic_utc(*existing: datetime | None, candidate: datetime | None = None) -> datetime:
+    """Return a UTC-aware datetime strictly greater than all existing timestamps."""
+    now_ts = _to_utc(candidate or utc_now())
+    floor_ts: datetime | None = None
+    for ts in existing:
+        if ts is None:
+            continue
+        ts_utc = _to_utc(ts)
+        if floor_ts is None or ts_utc > floor_ts:
+            floor_ts = ts_utc
+    if floor_ts is not None and now_ts <= floor_ts:
+        return floor_ts + timedelta(microseconds=1)
+    return now_ts
+
+
 class PersistenceError(RuntimeError):
     """Base error for PostgreSQL repository operations."""
 
@@ -59,6 +82,13 @@ class RecordNotFoundError(PersistenceError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message, status_code=404)
+
+
+class ConcurrentModificationError(PersistenceError):
+    """Raised when an optimistic compare-and-swap update detects a concurrent write."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=409)
 
 
 def normalize_project_origin(url: str) -> tuple[str, str, str]:
@@ -462,9 +492,10 @@ class PersistenceRepository:
         exploration_id: str | None = None,
         created_at: datetime | None = None,
         updated_at: datetime | None = None,
+        expected_updated_at: Any = _UNSET,
         commit: bool = True,
     ) -> TestPlanRecord:
-        """Persist or upsert a TestPlan (linked to ExplorationRecord when exploration-backed)."""
+        """Persist or upsert a TestPlan with optional CAS version check (linked to ExplorationRecord when exploration-backed)."""
         effective_exp_id = exploration_id or test_plan.exploration_id
         exploration_row: ExplorationRecord | None = None
         if effective_exp_id:
@@ -479,15 +510,40 @@ class PersistenceRepository:
             validated_exp_id = None
 
         payload = test_plan.model_dump(mode="json")
-        now_ts = updated_at or utc_now()
 
         existing: TestPlanRecord | None = None
         if exploration_row is not None:
-            existing = self.session.scalar(
-                sa.select(TestPlanRecord).where(
-                    TestPlanRecord.exploration_record_id == exploration_row.id
-                )
+            # Lock ExplorationRecord before TestPlanRecord (same parent -> child order as save_execution)
+            # so concurrent initial plan inserts or full-plan overwrites serialize cleanly on PostgreSQL.
+            self.session.execute(
+                sa.select(ExplorationRecord.id)
+                .where(ExplorationRecord.id == exploration_row.id)
+                .with_for_update()
             )
+            existing = self.session.scalar(
+                sa.select(TestPlanRecord)
+                .where(TestPlanRecord.exploration_record_id == exploration_row.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+
+        if expected_updated_at is not _UNSET:
+            if expected_updated_at is None:
+                if existing is not None:
+                    raise ConcurrentModificationError(
+                        f"Test plan '{validated_exp_id or ''}' was created concurrently; reload and retry."
+                    )
+            else:
+                if existing is None or _to_utc(existing.updated_at) != _to_utc(expected_updated_at):
+                    raise ConcurrentModificationError(
+                        f"Test plan '{validated_exp_id or ''}' was modified concurrently; reload and retry."
+                    )
+
+        now_ts = (
+            _to_utc(updated_at)
+            if updated_at is not None
+            else _next_monotonic_utc(existing.updated_at if existing is not None else None)
+        )
 
         if existing is not None:
             existing.project_id = project_id
@@ -522,11 +578,20 @@ class PersistenceRepository:
             )
             self.session.add(record)
 
-        if commit:
-            self.session.commit()
-            self.session.refresh(record)
-        else:
-            self.session.flush()
+        try:
+            if commit:
+                self.session.commit()
+                self.session.refresh(record)
+            else:
+                self.session.flush()
+        except IntegrityError as exc:
+            if commit:
+                self.session.rollback()
+            if expected_updated_at is not _UNSET:
+                raise ConcurrentModificationError(
+                    f"Test plan '{validated_exp_id or ''}' was created concurrently; reload and retry."
+                ) from exc
+            raise
 
         logger.info(
             "TestPlan persisted in database: plan_id=%s exploration_id=%s test_cases=%d",
@@ -575,6 +640,15 @@ class PersistenceRepository:
     def get_test_plan(self, identifier: str) -> TestPlanDetail:
         row = self._find_test_plan_row(identifier)
         return self._to_plan_detail(row)
+
+    def get_optional_test_plan_updated_at(self, exploration_id: str) -> datetime | None:
+        """Return the current updated_at timestamp of the saved TestPlanRecord for an exploration, or None."""
+        validated_exp = validate_exploration_id(exploration_id)
+        return self.session.scalar(
+            sa.select(TestPlanRecord.updated_at).where(
+                TestPlanRecord.exploration_id == validated_exp
+            )
+        )
 
     def get_stored_test_plan_record(self, exploration_id: str) -> StoredTestPlanRecord:
         detail = self.get_test_plan(exploration_id)
@@ -640,11 +714,29 @@ class PersistenceRepository:
     ) -> TestExecutionRecord:
         """Persist or upsert an ExecutionSummary, its step results, screenshot/evidence metadata, and verified statuses."""
         exp_row = self._find_exploration_row(summary.exploration_id)
+        # Lock ExplorationRecord before TestPlanRecord (consistent parent -> child lock order)
+        # so both execution timestamps and TestPlanRecord verification updates stay race-free on PostgreSQL.
+        self.session.execute(
+            sa.select(ExplorationRecord.id)
+            .where(ExplorationRecord.id == exp_row.id)
+            .with_for_update()
+        )
         plan_row = self.session.scalar(
-            sa.select(TestPlanRecord).where(TestPlanRecord.exploration_record_id == exp_row.id)
+            sa.select(TestPlanRecord)
+            .where(TestPlanRecord.exploration_record_id == exp_row.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         overall_status = _derive_execution_status(summary)
-        now_ts = utc_now()
+        latest_existing_ts = self.session.scalar(
+            sa.select(sa.func.max(TestExecutionRecord.updated_at)).where(
+                TestExecutionRecord.exploration_record_id == exp_row.id
+            )
+        )
+        now_ts = _next_monotonic_utc(
+            latest_existing_ts,
+            plan_row.updated_at if plan_row is not None else None,
+        )
 
         existing = self.session.scalar(
             sa.select(TestExecutionRecord).where(
@@ -1036,3 +1128,139 @@ class PersistenceRepository:
             summary=summary,
             evidence=evidence_items,
         )
+
+    def get_test_plan_record_by_uuid(self, plan_id: str) -> TestPlanRecord:
+        """Strictly resolve a TestPlanRecord by its primary UUID (never by exploration_id)."""
+        as_uuid = _parse_optional_uuid(plan_id)
+        if as_uuid is None:
+            raise PersistenceError(
+                "test_plan_id must be an exact test plan UUID in PostgreSQL mode.",
+                status_code=422,
+            )
+        row = self.session.get(TestPlanRecord, as_uuid)
+        if row is None:
+            raise RecordNotFoundError(
+                f"No saved test plan found for test_plan_id '{plan_id}'."
+            )
+        return row
+
+    def resolve_plan_execution_outcomes(
+        self,
+        plan_row: TestPlanRecord,
+        *,
+        execution_id: str | None = None,
+    ) -> dict[str, tuple[str, str | None]]:
+        """
+        Resolve the latest known execution outcome `(test_status, error_details)` independently
+        for every `test_id` across executions belonging to `plan_row.id`.
+        """
+        outcomes: dict[str, tuple[str, str | None]] = {}
+        if execution_id is not None:
+            cleaned_exec_id = execution_id.strip()
+            exec_row = self.session.scalar(
+                sa.select(TestExecutionRecord)
+                .options(selectinload(TestExecutionRecord.step_results))
+                .where(TestExecutionRecord.execution_id == cleaned_exec_id)
+            )
+            if exec_row is None:
+                raise RecordNotFoundError(f"Execution '{cleaned_exec_id}' was not found.")
+            if exec_row.test_plan_record_id != plan_row.id:
+                raise PersistenceError(
+                    f"Execution '{cleaned_exec_id}' does not belong to test_plan_id '{plan_row.id}'.",
+                    status_code=422,
+                )
+            exec_rows = [exec_row]
+        else:
+            exec_rows = list(
+                self.session.scalars(
+                    sa.select(TestExecutionRecord)
+                    .options(selectinload(TestExecutionRecord.step_results))
+                    .where(TestExecutionRecord.test_plan_record_id == plan_row.id)
+                    .order_by(
+                        TestExecutionRecord.updated_at.desc(),
+                        TestExecutionRecord.created_at.desc(),
+                        TestExecutionRecord.execution_id.desc(),
+                        TestExecutionRecord.id.desc(),
+                    )
+                ).all()
+            )
+
+        for exec_row in exec_rows:
+            for step_row in sorted(exec_row.step_results, key=lambda r: (r.test_id, r.step_number)):
+                if step_row.test_id not in outcomes:
+                    outcomes[step_row.test_id] = (step_row.test_status, step_row.test_error_details)
+        return outcomes
+
+    def update_test_plan_cas(
+        self,
+        plan_id: uuid.UUID,
+        updated_plan: TestPlan,
+        *,
+        expected_updated_at: datetime,
+        commit: bool = True,
+    ) -> TestPlanRecord:
+        """Atomically update a saved TestPlanRecord using conditional updated_at CAS."""
+        payload = updated_plan.model_dump(mode="json")
+        next_updated_at = _next_monotonic_utc(expected_updated_at)
+
+        stmt = (
+            sa.update(TestPlanRecord)
+            .where(
+                TestPlanRecord.id == plan_id,
+                TestPlanRecord.updated_at == expected_updated_at,
+            )
+            .values(
+                url=updated_plan.url,
+                scope=updated_plan.scope,
+                model=updated_plan.model,
+                inspection_performed=updated_plan.inspection_performed,
+                exploration_status=updated_plan.exploration_status,
+                status=updated_plan.status,
+                summary=updated_plan.summary,
+                test_cases_count=len(updated_plan.test_cases),
+                plan_payload=payload,
+                updated_at=next_updated_at,
+            )
+        )
+        result = self.session.execute(stmt)
+        if int(getattr(result, "rowcount", 0) or 0) != 1:
+            if commit:
+                self.session.rollback()
+            raise ConcurrentModificationError(
+                f"Test plan '{plan_id}' was modified concurrently; reload and retry regeneration."
+            )
+
+        self.session.expire_all()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
+
+        refreshed = self.session.get(TestPlanRecord, plan_id)
+        if refreshed is None:
+            raise RecordNotFoundError(f"Test plan '{plan_id}' disappeared after update.")
+        self.session.refresh(refreshed)
+        return refreshed
+
+    def verify_test_plan_version(
+        self,
+        plan_id: uuid.UUID,
+        *,
+        expected_updated_at: datetime,
+    ) -> None:
+        """Verify without mutating that `TestPlanRecord.updated_at` still equals `expected_updated_at`."""
+        current_ts = self.session.scalar(
+            sa.select(TestPlanRecord.updated_at).where(TestPlanRecord.id == plan_id)
+        )
+        if current_ts is None:
+            raise RecordNotFoundError(f"Test plan '{plan_id}' no longer exists.")
+        cur_cmp = current_ts.replace(tzinfo=None) if current_ts.tzinfo is not None else current_ts
+        exp_cmp = (
+            expected_updated_at.replace(tzinfo=None)
+            if expected_updated_at.tzinfo is not None
+            else expected_updated_at
+        )
+        if cur_cmp != exp_cmp:
+            raise ConcurrentModificationError(
+                f"Test plan '{plan_id}' was modified concurrently; reload and retry regeneration."
+            )

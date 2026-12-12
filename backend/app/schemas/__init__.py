@@ -5,6 +5,7 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from app.schemas.exploration import (
+    AccessibleNameSource,
     ButtonInfo,
     CheckboxInfo,
     EvidenceProvenance,
@@ -38,6 +39,9 @@ from app.schemas.test import (
     FailureClassification,
     FailureOrigin,
     GenerateFromExplorationRequest,
+    RegenerateBlockedTestsRequest,
+    RegenerateBlockedTestsResponse,
+    RegenerationMode,
     StepErrorCategory,
     StepStatus,
     TestCase,
@@ -80,6 +84,7 @@ class InspectAndGenerateResponse(BaseModel):
 
 
 __all__ = [
+    "AccessibleNameSource",
     "ButtonInfo",
     "CheckboxInfo",
     "EvidenceMetadataItem",
@@ -107,6 +112,9 @@ __all__ = [
     "PaginatedTestPlansResponse",
     "ProjectDetail",
     "ProjectSummary",
+    "RegenerateBlockedTestsRequest",
+    "RegenerateBlockedTestsResponse",
+    "RegenerationMode",
     "StepErrorCategory",
     "StepStatus",
     "TestCase",
