@@ -154,6 +154,26 @@ function formatExplorationError(error: unknown): FormattedErrorState {
   };
 }
 
+function isAbortError(error: unknown): boolean {
+  return (
+    (isApiError(error) && error.category === "aborted") ||
+    (typeof error === "object" &&
+      error !== null &&
+      "name" in error &&
+      error.name === "AbortError")
+  );
+}
+
+function formatElapsedTime(totalSeconds: number): string {
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = String(totalSeconds % 60).padStart(2, "0");
+  return `${minutes}m ${seconds}s`;
+}
+
 export function ExplorationWorkflow() {
   const urlInputId = useId();
   const urlHintId = useId();
@@ -170,18 +190,82 @@ export function ExplorationWorkflow() {
   const [requestState, setRequestState] = useState<ExplorationRequestState>("idle");
   const [exploration, setExploration] = useState<WebsiteExploration | null>(null);
   const [apiError, setApiError] = useState<FormattedErrorState | null>(null);
+  const [requestCancelled, setRequestCancelled] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
+  const activeControllerRef = useRef<AbortController | null>(null);
+  const requestIdRef = useRef(0);
+  const startedAtRef = useRef<number | null>(null);
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      requestIdRef.current += 1;
+      inFlightRef.current = false;
+      activeControllerRef.current?.abort();
+      activeControllerRef.current = null;
+      startedAtRef.current = null;
+      if (timerRef.current !== null) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
     };
   }, []);
 
   const isSubmitting = requestState === "submitting";
+
+  useEffect(() => {
+    if (!isSubmitting || startedAtRef.current === null) {
+      return;
+    }
+
+    const requestId = requestIdRef.current;
+    const startedAt = startedAtRef.current;
+    const intervalId = setInterval(() => {
+      if (mountedRef.current && requestIdRef.current === requestId) {
+        setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+      }
+    }, 1000);
+    timerRef.current = intervalId;
+
+    return () => {
+      clearInterval(intervalId);
+      if (timerRef.current === intervalId) {
+        timerRef.current = null;
+      }
+    };
+  }, [isSubmitting]);
+
+  function stopElapsedTimer(): void {
+    if (timerRef.current !== null) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    startedAtRef.current = null;
+    if (mountedRef.current) {
+      setElapsedSeconds(0);
+    }
+  }
+
+  function handleCancel(): void {
+    const controller = activeControllerRef.current;
+    if (!controller || !inFlightRef.current) {
+      return;
+    }
+
+    controller.abort();
+    requestIdRef.current += 1;
+    activeControllerRef.current = null;
+    inFlightRef.current = false;
+    stopElapsedTimer();
+    setRequestState("idle");
+    setRequestCancelled(true);
+    setApiError(null);
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -207,26 +291,43 @@ export function ExplorationWorkflow() {
       ? { url: urlValidation.value, scope: scopeValidation.value }
       : { url: urlValidation.value };
 
+    const controller = new AbortController();
+    const requestId = requestIdRef.current + 1;
+    requestIdRef.current = requestId;
+    activeControllerRef.current = controller;
     inFlightRef.current = true;
+    startedAtRef.current = Date.now();
     setExploration(null);
     setRequestState("submitting");
+    setRequestCancelled(false);
+    setElapsedSeconds(0);
     setApiError(null);
 
     try {
-      const result = await runExploration(payload);
-      if (!mountedRef.current) {
+      const result = await runExploration(payload, { signal: controller.signal });
+      if (!mountedRef.current || requestIdRef.current !== requestId) {
         return;
       }
       setExploration(result);
       setRequestState("success");
     } catch (error: unknown) {
-      if (!mountedRef.current) {
+      if (!mountedRef.current || requestIdRef.current !== requestId) {
         return;
       }
-      setApiError(formatExplorationError(error));
-      setRequestState("error");
+      if (isAbortError(error)) {
+        setRequestState("idle");
+        setRequestCancelled(true);
+        setApiError(null);
+      } else {
+        setApiError(formatExplorationError(error));
+        setRequestState("error");
+      }
     } finally {
-      inFlightRef.current = false;
+      if (requestIdRef.current === requestId) {
+        activeControllerRef.current = null;
+        inFlightRef.current = false;
+        stopElapsedTimer();
+      }
     }
   }
 
@@ -339,6 +440,7 @@ export function ExplorationWorkflow() {
                 variant="primary"
                 size="md"
                 disabled={isSubmitting}
+                aria-busy={isSubmitting}
                 leftIcon={
                   isSubmitting ? (
                     <span
@@ -359,23 +461,47 @@ export function ExplorationWorkflow() {
           </form>
 
           {isSubmitting ? (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-indigo-200 bg-indigo-50/70 px-4 py-3">
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex items-start gap-3 text-xs leading-5 text-indigo-950"
+              >
+                <span
+                  className="mt-0.5 h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-indigo-300 border-t-indigo-600"
+                  aria-hidden="true"
+                />
+                <div>
+                  <p className="font-semibold">
+                    Exploration is running. This may take several minutes.
+                  </p>
+                  <p className="mt-0.5 text-indigo-900/80">
+                    The browser request can take up to 300 seconds. The backend operation may continue if the request is cancelled.
+                  </p>
+                  <p className="mt-1 font-medium text-indigo-900" aria-live="off">
+                    Elapsed time: {formatElapsedTime(elapsedSeconds)}
+                  </p>
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleCancel}
+                aria-label="Cancel exploration request"
+              >
+                Cancel Exploration
+              </Button>
+            </div>
+          ) : null}
+
+          {requestCancelled ? (
             <div
               role="status"
               aria-live="polite"
-              className="mt-4 flex items-start gap-3 rounded-lg border border-indigo-200 bg-indigo-50/70 px-4 py-3 text-xs leading-5 text-indigo-950"
+              className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900"
             >
-              <span
-                className="mt-0.5 h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-indigo-300 border-t-indigo-600"
-                aria-hidden="true"
-              />
-              <div>
-                <p className="font-semibold">
-                  Exploration is running. This may take several minutes.
-                </p>
-                <p className="mt-0.5 text-indigo-900/80">
-                  TinyFish exploration and read-only DOM inspection run in a single backend request (up to 300s client timeout).
-                </p>
-              </div>
+              Request cancelled in this browser. The backend operation may continue running.
             </div>
           ) : null}
 
