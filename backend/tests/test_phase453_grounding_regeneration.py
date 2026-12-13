@@ -66,7 +66,10 @@ from app.services.gemini import (  # noqa: E402
 )
 from app.services.playwright_executor import execute_test_cases  # noqa: E402
 from app.services.step_grounding import (  # noqa: E402
+    RequiredAssertion,
     _extract_button_targets_from_test,
+    _canonical_action_matches_required_assertions,
+    _missing_required_assertions,
     assess_deterministic_readiness,
     build_evidence_index,
     compile_test_case_steps,
@@ -559,6 +562,179 @@ class GroundingAndIntentPreservationTests(unittest.TestCase):
         self.assertEqual(pwd_steps[0].expected_fields[0].type, "password")
         self.assertTrue(pwd_steps[0].expected_fields[0].required)
 
+    def test_action_sequence_order_multiplicity_rewording_and_split_combining(self) -> None:
+        exploration = _sample_exploration()
+        inspected_urls, exact_lower, evidence_tokens = build_evidence_index(exploration)
+
+        # Reversing navigation and assertion actions MUST fail even if both action types remain present.
+        nav_orig = TestCase(
+            test_id="TC-SEQ-NAV",
+            title="Verify Checkboxes link and heading",
+            description="Follow the Checkboxes link and then verify the heading.",
+            page_url="https://example.test/",
+            category="navigation",
+            priority="high",
+            steps=[
+                "Open https://example.test/",
+                "Click Checkboxes link",
+                "Verify heading Checkboxes is visible",
+            ],
+            expected_result="Navigates to https://example.test/checkboxes and displays Checkboxes heading",
+            locator_hints=[
+                "a[href='https://example.test/checkboxes']",
+                "h3:has-text('Checkboxes')",
+            ],
+        )
+        nav_reversed = nav_orig.model_copy(
+            update={
+                "steps": [
+                    "Open https://example.test/",
+                    "Verify heading Checkboxes is visible",
+                    "Click Checkboxes link",
+                ],
+            }
+        )
+        ok_nav_reversed, nav_reason = validate_regenerated_intent_preserved(
+            nav_orig,
+            nav_reversed,
+            exploration,
+            inspected_urls=inspected_urls,
+            exact_lower=exact_lower,
+            evidence_tokens=evidence_tokens,
+        )
+        self.assertFalse(ok_nav_reversed)
+        self.assertIn("action sequence", nav_reason or "")
+
+        # Duplicate assertions MUST change the canonical multiplicity and be rejected.
+        duplicate_orig = TestCase(
+            test_id="TC-SEQ-DUP",
+            title="Verify Checkboxes heading once",
+            description="Verify the Checkboxes heading is visible once.",
+            page_url="https://example.test/checkboxes",
+            category="ui",
+            priority="medium",
+            steps=[
+                "Open https://example.test/checkboxes",
+                "Verify heading Checkboxes is visible",
+            ],
+            expected_result="Checkboxes heading is visible",
+            locator_hints=["h3:has-text('Checkboxes')"],
+        )
+        duplicate_candidate = duplicate_orig.model_copy(
+            update={
+                "steps": [
+                    "Open https://example.test/checkboxes",
+                    "Verify heading Checkboxes is visible",
+                    "Verify heading Checkboxes is visible",
+                ],
+            }
+        )
+        ok_duplicate, duplicate_reason = validate_regenerated_intent_preserved(
+            duplicate_orig,
+            duplicate_candidate,
+            exploration,
+            inspected_urls=inspected_urls,
+            exact_lower=exact_lower,
+            evidence_tokens=evidence_tokens,
+        )
+        self.assertFalse(ok_duplicate)
+        self.assertIn("duplicate action count", duplicate_reason or "")
+
+        # Rewording with the same canonical actions MUST remain accepted.
+        reword_orig = TestCase(
+            test_id="TC-SEQ-REWORD",
+            title="Verify Welcome heading",
+            description="Verify the Welcome heading is visible.",
+            page_url="https://example.test/",
+            category="ui",
+            priority="medium",
+            steps=[
+                "Open https://example.test/",
+                "Verify heading Welcome to Example is visible",
+            ],
+            expected_result="Welcome to Example heading is visible",
+            locator_hints=["h1:has-text('Welcome to Example')"],
+        )
+        reword_candidate = reword_orig.model_copy(
+            update={
+                "title": "Confirm Welcome heading",
+                "steps": [
+                    "Open https://example.test/",
+                    "Confirm Welcome to Example heading is displayed",
+                ],
+            }
+        )
+        ok_reword, reword_reason = validate_regenerated_intent_preserved(
+            reword_orig,
+            reword_candidate,
+            exploration,
+            inspected_urls=inspected_urls,
+            exact_lower=exact_lower,
+            evidence_tokens=evidence_tokens,
+        )
+        self.assertTrue(ok_reword, msg=reword_reason)
+
+        # One combined input assertion and two split input assertions MUST canonicalize equivalently.
+        combined_orig = TestCase(
+            test_id="TC-SEQ-COMBINED",
+            title="Verify username and password inputs",
+            description="Verify username and password input fields are visible.",
+            page_url="https://example.test/login",
+            category="forms",
+            priority="high",
+            steps=[
+                "Open https://example.test/login",
+                "Verify username and password inputs are visible",
+            ],
+            expected_result="Username and password inputs are visible",
+            locator_hints=["input[name='username']", "input[name='password']"],
+        )
+        split_candidate = combined_orig.model_copy(
+            update={
+                "steps": [
+                    "Open https://example.test/login",
+                    "Verify username input is visible",
+                    "Verify password input is visible",
+                ],
+            }
+        )
+        ok_split, split_reason = validate_regenerated_intent_preserved(
+            combined_orig,
+            split_candidate,
+            exploration,
+            inspected_urls=inspected_urls,
+            exact_lower=exact_lower,
+            evidence_tokens=evidence_tokens,
+        )
+        self.assertTrue(ok_split, msg=split_reason)
+
+        combined_candidate = combined_orig.model_copy(
+            update={
+                "steps": [
+                    "Open https://example.test/login",
+                    "Verify username and password inputs are visible",
+                ],
+            }
+        )
+        split_orig = combined_orig.model_copy(
+            update={
+                "steps": [
+                    "Open https://example.test/login",
+                    "Verify username input is visible",
+                    "Verify password input is visible",
+                ],
+            }
+        )
+        ok_combined, combined_reason = validate_regenerated_intent_preserved(
+            split_orig,
+            combined_candidate,
+            exploration,
+            inspected_urls=inspected_urls,
+            exact_lower=exact_lower,
+            evidence_tokens=evidence_tokens,
+        )
+        self.assertTrue(ok_combined, msg=combined_reason)
+
     def test_semantic_intent_preservation_blocks_weakening(self) -> None:
         exploration = _sample_exploration()
         inspected_urls, exact_lower, evidence_tokens = build_evidence_index(exploration)
@@ -863,6 +1039,238 @@ class GroundingAndIntentPreservationTests(unittest.TestCase):
         )
         self.assertFalse(ok_nav)
 
+        # Valid blocked-link repair: adding the original required link navigation and URL assertion is accepted.
+        nav_valid_repair = nav_blocked.model_copy(
+            update={
+                "steps": [
+                    "Open https://example.test/",
+                    "Click Form Auth link",
+                    "Verify URL is https://example.test/login",
+                ],
+                "locator_hints": ["a[href='https://example.test/login']"],
+                "execution_readiness": "deterministic_executable",
+                "manual_review_required": False,
+            }
+        )
+        ok_nav_valid, nav_valid_reason = validate_regenerated_intent_preserved(
+            nav_blocked,
+            nav_valid_repair,
+            exp,
+            inspected_urls=urls,
+            exact_lower=exact,
+            evidence_tokens=tokens,
+        )
+        self.assertTrue(ok_nav_valid, msg=nav_valid_reason)
+
+        # Extra link navigation to an unrelated destination MUST fail.
+        nav_extra_unrelated = nav_blocked.model_copy(
+            update={
+                "steps": [
+                    "Open https://example.test/",
+                    "Click Form Auth link",
+                    "Click Checkboxes link",
+                    "Verify URL is https://example.test/login",
+                ],
+                "locator_hints": [
+                    "a[href='https://example.test/login']",
+                    "a[href='https://example.test/checkboxes']",
+                ],
+                "execution_readiness": "deterministic_executable",
+                "manual_review_required": False,
+            }
+        )
+        ok_nav_extra, nav_extra_reason = validate_regenerated_intent_preserved(
+            nav_blocked,
+            nav_extra_unrelated,
+            exp,
+            inspected_urls=urls,
+            exact_lower=exact,
+            evidence_tokens=tokens,
+        )
+        self.assertFalse(ok_nav_extra)
+        self.assertIn("original intent", nav_extra_reason or "")
+
+        # Extra heading assertion for an unrelated heading MUST fail.
+        nav_extra_heading = nav_valid_repair.model_copy(
+            update={
+                "steps": [
+                    "Open https://example.test/",
+                    "Click Form Auth link",
+                    "Verify URL is https://example.test/login",
+                    "Verify heading Checkboxes is visible",
+                ],
+                "locator_hints": [
+                    "a[href='https://example.test/login']",
+                    "h3:has-text('Checkboxes')",
+                ],
+            }
+        )
+        ok_nav_heading, nav_heading_reason = validate_regenerated_intent_preserved(
+            nav_blocked,
+            nav_extra_heading,
+            exp,
+            inspected_urls=urls,
+            exact_lower=exact,
+            evidence_tokens=tokens,
+        )
+        self.assertFalse(ok_nav_heading)
+        self.assertIn("original intent", nav_heading_reason or "")
+
+        # A genuinely missing required heading may be repaired by an extra heading assertion.
+        blocked_heading_orig = TestCase(
+            test_id="TC-BLOCKED-HEADING",
+            title="Verify Checkboxes heading",
+            description="Check that the Checkboxes heading is visible.",
+            page_url="https://example.test/checkboxes",
+            category="ui",
+            priority="medium",
+            steps=[
+                "Open https://example.test/checkboxes",
+                "Verify heading Checkboxes is visible",
+            ],
+            expected_result="Checkboxes heading is visible",
+            locator_hints=[],
+            execution_readiness="manual_review_required",
+            manual_review_required=True,
+        )
+        blocked_heading_repaired = blocked_heading_orig.model_copy(
+            update={
+                "locator_hints": ["h3:has-text('Checkboxes')"],
+                "execution_readiness": "deterministic_executable",
+                "manual_review_required": False,
+            }
+        )
+        ok_heading_repair, heading_repair_reason = validate_regenerated_intent_preserved(
+            blocked_heading_orig,
+            blocked_heading_repaired,
+            exp,
+            inspected_urls=urls,
+            exact_lower=exact,
+            evidence_tokens=tokens,
+        )
+        self.assertTrue(ok_heading_repair, msg=heading_repair_reason)
+
+        # A single missing heading requirement cannot justify two distinct added assertions.
+        extra_heading = HeadingInfo(
+            text="Repair Extra",
+            tag="h2",
+            element_tag="h2",
+            accessible_name="Repair Extra",
+            accessible_name_evidence="explicit_dom",
+            accessible_name_source="aria_snapshot",
+            page_url="https://example.test/checkboxes",
+            tag_evidence="explicit_dom",
+        )
+        repair_exploration = exp.model_copy(
+            update={
+                "pages": [
+                    page.model_copy(
+                        update={
+                            "headings": [*page.headings, "Repair Extra"],
+                            "heading_items": [*page.heading_items, extra_heading],
+                        }
+                    )
+                    if page.url == "https://example.test/checkboxes"
+                    else page
+                    for page in exp.pages
+                ]
+            }
+        )
+        repair_urls, repair_exact, repair_tokens = build_evidence_index(repair_exploration)
+        blocked_heading_two_extras = blocked_heading_repaired.model_copy(
+            update={
+                "steps": [
+                    "Open https://example.test/checkboxes",
+                    "Verify heading Checkboxes is visible",
+                    "Verify heading Repair Extra is visible",
+                ],
+                "locator_hints": [
+                    "h3:has-text('Checkboxes')",
+                    "h2:has-text('Repair Extra')",
+                ],
+            }
+        )
+        ok_heading_two_extras, two_extras_reason = validate_regenerated_intent_preserved(
+            blocked_heading_orig,
+            blocked_heading_two_extras,
+            repair_exploration,
+            inspected_urls=repair_urls,
+            exact_lower=repair_exact,
+            evidence_tokens=repair_tokens,
+        )
+        self.assertFalse(ok_heading_two_extras)
+        self.assertIn("original intent", two_extras_reason or "")
+
+        # Duplicate heading assertions are rejected once the original heading assertion is already preserved.
+        heading_duplicate_orig = TestCase(
+            test_id="TC-DUP-HEADING",
+            title="Verify Checkboxes heading once",
+            description="Check that the Checkboxes heading is visible once.",
+            page_url="https://example.test/checkboxes",
+            category="ui",
+            priority="medium",
+            steps=[
+                "Open https://example.test/checkboxes",
+                "Verify heading Checkboxes is visible",
+            ],
+            expected_result="Checkboxes heading is visible",
+            locator_hints=["h3:has-text('Checkboxes')"],
+        )
+        heading_duplicate_candidate = heading_duplicate_orig.model_copy(
+            update={
+                "steps": [
+                    "Open https://example.test/checkboxes",
+                    "Verify heading Checkboxes is visible",
+                    "Verify heading Checkboxes is visible",
+                ],
+            }
+        )
+        ok_heading_duplicate, heading_duplicate_reason = validate_regenerated_intent_preserved(
+            heading_duplicate_orig,
+            heading_duplicate_candidate,
+            exp,
+            inspected_urls=urls,
+            exact_lower=exact,
+            evidence_tokens=tokens,
+        )
+        self.assertFalse(ok_heading_duplicate)
+        self.assertIn("original intent", heading_duplicate_reason or "")
+
+        # Duplicate URL assertions are rejected once the original URL assertion is preserved.
+        url_duplicate_orig = TestCase(
+            test_id="TC-DUP-URL",
+            title="Verify login URL",
+            description="Verify the browser reaches the login URL.",
+            page_url="https://example.test/",
+            category="navigation",
+            priority="medium",
+            steps=[
+                "Open https://example.test/",
+                "Verify URL is https://example.test/login",
+            ],
+            expected_result="Browser URL is https://example.test/login",
+            locator_hints=[],
+        )
+        url_duplicate_candidate = url_duplicate_orig.model_copy(
+            update={
+                "steps": [
+                    "Open https://example.test/",
+                    "Verify URL is https://example.test/login",
+                    "Verify URL is https://example.test/login",
+                ],
+            }
+        )
+        ok_url_duplicate, url_duplicate_reason = validate_regenerated_intent_preserved(
+            url_duplicate_orig,
+            url_duplicate_candidate,
+            exp,
+            inspected_urls=urls,
+            exact_lower=exact,
+            evidence_tokens=tokens,
+        )
+        self.assertFalse(ok_url_duplicate)
+        self.assertIn("original intent", url_duplicate_reason or "")
+
         # 4. Exact placeholder and input type changes MUST be rejected.
         attr_orig = TestCase(
             test_id="TC-ATTR",
@@ -1019,6 +1427,179 @@ class GroundingAndIntentPreservationTests(unittest.TestCase):
         url_reqs = [r for r in sub_reqs if r.kind == "url"]
         self.assertEqual(len(url_reqs), 1)
         self.assertEqual(url_reqs[0].expected_url, "https://example.test/checkboxes")
+
+    def test_blocked_repair_consumes_requirements_and_keeps_navigation_distinct_from_url_assertions(self) -> None:
+        destination = "https://example.test/login"
+        url_requirement = RequiredAssertion(
+            kind="url",
+            description="Browser URL reaches login",
+            expected_url=destination,
+        )
+
+        # An extra navigation is not justified by a URL assertion already preserved in the original sequence.
+        missing = _missing_required_assertions(
+            (("assert_url", destination),),
+            [url_requirement],
+        )
+        self.assertEqual(missing, [])
+        self.assertIsNone(
+            _canonical_action_matches_required_assertions(
+                ("navigate_link", destination),
+                missing,
+            )
+        )
+
+        # A navigation action alone does not satisfy a separate URL verification requirement.
+        missing = _missing_required_assertions(
+            (("navigate_link", destination),),
+            [url_requirement],
+            requires_link_navigation=True,
+        )
+        self.assertIn(url_requirement, missing)
+        self.assertIsNone(
+            _canonical_action_matches_required_assertions(
+                ("navigate_link", destination),
+                [url_requirement],
+            )
+        )
+
+        # When both original intents are represented, an additional link navigation has no missing requirement.
+        missing = _missing_required_assertions(
+            (
+                ("navigate_link", destination),
+                ("assert_url", destination),
+            ),
+            [url_requirement],
+            requires_link_navigation=True,
+        )
+        self.assertEqual(missing, [])
+        self.assertIsNone(
+            _canonical_action_matches_required_assertions(
+                ("navigate_link", destination),
+                missing,
+            )
+        )
+
+        exploration = _sample_exploration()
+        inspected_urls, exact_lower, evidence_tokens = build_evidence_index(exploration)
+        blocked_original = TestCase(
+            test_id="TC-NAV-BLOCKED-HEADING",
+            title="Navigate to Checkboxes and verify heading",
+            description="Click the Checkboxes link and verify the destination URL and heading.",
+            page_url="https://example.test/",
+            category="navigation",
+            priority="medium",
+            steps=[
+                "Open https://example.test/",
+                "Click Checkboxes link",
+                "Verify heading Checkboxes is visible",
+                "Verify URL is https://example.test/checkboxes",
+            ],
+            expected_result=(
+                "Navigates to https://example.test/checkboxes and displays Checkboxes heading"
+            ),
+            locator_hints=["a[href='https://example.test/checkboxes']"],
+            execution_readiness="manual_review_required",
+            manual_review_required=True,
+        )
+        unnecessary_navigation = blocked_original.model_copy(
+            update={
+                "steps": [
+                    *blocked_original.steps,
+                    "Click Checkboxes link again",
+                ],
+                "locator_hints": [
+                    "a[href='https://example.test/checkboxes']",
+                    "h3:has-text('Checkboxes')",
+                ],
+                "execution_readiness": "deterministic_executable",
+                "manual_review_required": False,
+            }
+        )
+        accepted_extra_navigation, extra_navigation_reason = validate_regenerated_intent_preserved(
+            blocked_original,
+            unnecessary_navigation,
+            exploration,
+            inspected_urls=inspected_urls,
+            exact_lower=exact_lower,
+            evidence_tokens=evidence_tokens,
+        )
+        self.assertFalse(accepted_extra_navigation)
+        self.assertIn("original intent", extra_navigation_reason or "")
+
+    def test_blocked_heading_repair_preserves_position_before_url_assertion(self) -> None:
+        exploration = _sample_exploration()
+        inspected_urls, exact_lower, evidence_tokens = build_evidence_index(exploration)
+        original = TestCase(
+            test_id="TC-ORDER-REPAIR",
+            title="Navigate to Checkboxes and verify heading",
+            description="Click Checkboxes link and verify destination URL and heading.",
+            page_url="https://example.test/",
+            category="navigation",
+            priority="medium",
+            steps=[
+                "Open https://example.test/",
+                "Click Checkboxes link",
+                "Verify heading Checkboxes is visible",
+                "Verify URL is https://example.test/checkboxes",
+            ],
+            expected_result=(
+                "Navigates to https://example.test/checkboxes and displays Checkboxes heading"
+            ),
+            locator_hints=["a[href='https://example.test/checkboxes']"],
+            execution_readiness="manual_review_required",
+            manual_review_required=True,
+        )
+
+        def candidate_with_order(assertion_steps: list[str]) -> TestCase:
+            return original.model_copy(
+                update={
+                    "steps": [
+                        "Open https://example.test/",
+                        "Click Checkboxes link",
+                        *assertion_steps,
+                    ],
+                    "locator_hints": [
+                        "a[href='https://example.test/checkboxes']",
+                        "h3:has-text('Checkboxes')",
+                    ],
+                    "execution_readiness": "deterministic_executable",
+                    "manual_review_required": False,
+                }
+            )
+
+        url_before_heading = candidate_with_order(
+            [
+                "Verify URL is https://example.test/checkboxes",
+                "Verify heading Checkboxes is visible",
+            ]
+        )
+        accepted_wrong_order, wrong_order_reason = validate_regenerated_intent_preserved(
+            original,
+            url_before_heading,
+            exploration,
+            inspected_urls=inspected_urls,
+            exact_lower=exact_lower,
+            evidence_tokens=evidence_tokens,
+        )
+        self.assertFalse(accepted_wrong_order)
+        self.assertIn("sequence position", wrong_order_reason or "")
+
+        heading_before_url = candidate_with_order(
+            [
+                "Verify heading Checkboxes is visible",
+                "Verify URL is https://example.test/checkboxes",
+            ]
+        )
+        accepted_original_order, original_order_reason = validate_regenerated_intent_preserved(
+            original,
+            heading_before_url,
+            exploration,
+            inspected_urls=inspected_urls,
+            exact_lower=exact_lower,
+            evidence_tokens=evidence_tokens,
+        )
+        self.assertTrue(accepted_original_order, msg=original_order_reason)
 
     def test_audit_fixes_button_swap_checkbox_clauses_field_binding_and_description_isolation(self) -> None:
         exp = WebsiteExploration(

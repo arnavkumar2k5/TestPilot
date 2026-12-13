@@ -3219,6 +3219,426 @@ def extract_semantic_constraints(test_case: TestCase | Any) -> SemanticConstrain
     )
 
 
+def _canonical_compiled_action_sequence(
+    compiled_steps: list[CompiledAction],
+    *,
+    include_blocked: bool = False,
+) -> tuple[tuple[Any, ...], ...]:
+    """Collapse compiled steps into ordered, target-aware semantic action signatures."""
+    canonical: list[tuple[Any, ...]] = []
+
+    for step in compiled_steps:
+        action = step.action
+
+        # An opening "navigate/open" step merely establishes the starting page. It is
+        # redundant with the test case's page_url and should not create an ordering constraint.
+        if action == "navigate" and step.step_number == 1:
+            continue
+
+        # Blocked actions describe execution limitations, not positive original intent.
+        # Include them for candidate sequences so an extra unsupported action cannot disappear.
+        if action in {"blocked_safety", "blocked_ambiguous"}:
+            if include_blocked:
+                canonical.append(
+                    (
+                        action,
+                        _normalize_target_token(step.target or ""),
+                        _normalize_target_token(step.block_reason or ""),
+                        _normalize_target_token(step.error_category or ""),
+                    )
+                )
+            continue
+
+        targets = [
+            _normalize_target_token(target)
+            for target in ([step.target] if step.target else []) + list(step.extra_targets or [])
+            if target
+        ]
+
+        if action == "navigate_link":
+            destination = normalized_url_key(step.expected_url or step.target or "")
+            canonical.append(("navigate_link", destination))
+        elif action == "navigate":
+            destination = normalized_url_key(step.expected_url or step.target or "")
+            canonical.append(("navigate", destination))
+        elif action == "assert_url":
+            destination = normalized_url_key(step.expected_url or step.target or "")
+            canonical.append(("assert_url", destination))
+        elif action == "assert_heading_visible":
+            heading_targets = targets
+            heading_texts = list(step.expected_texts or ())
+            heading_tags = list(step.expected_tags or ())
+
+            if heading_targets:
+                for index, target in enumerate(heading_targets):
+                    text = (
+                        _normalize_target_token(heading_texts[index])
+                        if index < len(heading_texts) and heading_texts[index]
+                        else target
+                    )
+                    tag = (
+                        _normalize_target_token(heading_tags[index])
+                        if index < len(heading_tags) and heading_tags[index]
+                        else ""
+                    )
+                    canonical.append(("assert_heading_visible", text, tag))
+            elif heading_texts:
+                for index, text in enumerate(heading_texts):
+                    tag = (
+                        _normalize_target_token(heading_tags[index])
+                        if index < len(heading_tags) and heading_tags[index]
+                        else ""
+                    )
+                    canonical.append(("assert_heading_visible", _normalize_target_token(text), tag))
+            else:
+                canonical.append(("assert_heading_visible",))
+        elif action == "assert_input_visible":
+            fields = list(step.expected_fields or ())
+            if fields:
+                ordered_fields: list[FieldInfo] = list(fields)
+                instruction_lower = step.instruction.lower()
+
+                def _field_position(field: FieldInfo) -> tuple[int, str]:
+                    name = _normalize_target_token(field.name or "")
+                    position = instruction_lower.find(name) if name else -1
+                    return (position if position >= 0 else 10_000, name)
+
+                ordered_fields.sort(key=_field_position)
+                for field in ordered_fields:
+                    name = _normalize_target_token(field.name or "")
+                    field_type = _normalize_target_token(field.type or "")
+                    placeholder = _normalize_target_token(field.placeholder or "")
+                    required_state = (
+                        "required"
+                        if field.required is True
+                        else "optional"
+                        if field.required is False
+                        else "unknown"
+                    )
+                    canonical.append(
+                        (
+                            "assert_input_visible",
+                            name,
+                            field_type,
+                            placeholder,
+                            required_state,
+                        )
+                    )
+            elif targets:
+                for target in targets:
+                    canonical.append(
+                        (
+                            "assert_input_visible",
+                            target,
+                            "required" if step.check_required else "optional" if step.check_not_required else "unknown",
+                            bool(step.check_placeholder),
+                            bool(step.check_type),
+                        )
+                    )
+            else:
+                canonical.append(("assert_input_visible",))
+        elif action == "assert_button_visible":
+            text = _normalize_target_token(step.expected_text or "")
+            tag = _normalize_target_token(step.expected_button_tag or "")
+            button_type = _normalize_target_token(step.expected_button_type or "")
+            if targets:
+                for target in targets:
+                    canonical.append(
+                        (
+                            "assert_button_visible",
+                            target,
+                            text,
+                            tag,
+                            button_type,
+                        )
+                    )
+            else:
+                canonical.append(("assert_button_visible", text, tag, button_type))
+        elif action == "assert_checkbox_state":
+            if step.expected_indices and step.expected_checked_list:
+                for index, checked in zip(step.expected_indices, step.expected_checked_list):
+                    canonical.append(
+                        (
+                            "assert_checkbox_state",
+                            str(index),
+                            "" if checked is None else str(bool(checked)).lower(),
+                        )
+                    )
+            else:
+                canonical.append(
+                    (
+                        "assert_checkbox_state",
+                        targets[0] if targets else "",
+                        "" if step.expected_checked is None else str(bool(step.expected_checked)).lower(),
+                        "" if step.expected_total_count is None else str(step.expected_total_count),
+                    )
+                )
+        elif targets:
+            for target in targets:
+                canonical.append((action, target))
+        else:
+            canonical.append((action,))
+
+    return tuple(canonical)
+
+
+def _ordered_action_subsequence_indices(
+    original: tuple[tuple[Any, ...], ...],
+    candidate: tuple[tuple[Any, ...], ...],
+) -> tuple[int, ...] | None:
+    candidate_index = 0
+    preserved_indices: list[int] = []
+    for original_action in original:
+        while (
+            candidate_index < len(candidate)
+            and candidate[candidate_index] != original_action
+        ):
+            candidate_index += 1
+        if candidate_index >= len(candidate):
+            return None
+        preserved_indices.append(candidate_index)
+        candidate_index += 1
+    return tuple(preserved_indices)
+
+
+def _missing_required_assertions(
+    original_action_sequence: tuple[tuple[Any, ...], ...],
+    required_assertions: list[RequiredAssertion],
+    *,
+    requires_link_navigation: bool = False,
+) -> list[RequiredAssertion]:
+    missing: list[RequiredAssertion] = []
+
+    for required in required_assertions:
+        if required.kind == "unsupported":
+            continue
+
+        represented = False
+        if required.kind == "url" and required.expected_url:
+            expected_destination = normalized_url_key(required.expected_url)
+            represented = any(
+                action_kind == "assert_url"
+                and len(action) > 1
+                and normalized_url_key(str(action[1] or "")) == expected_destination
+                for action in original_action_sequence
+                for action_kind in [action[0]]
+            )
+        elif required.kind == "heading":
+            for action in original_action_sequence:
+                if action[0] != "assert_heading_visible":
+                    continue
+                if not required.target_terms:
+                    represented = True
+                    break
+                text = _normalize_target_token(str(action[1] or ""))
+                if any(
+                    text == _normalize_target_token(target)
+                    for target in required.target_terms
+                ):
+                    represented = True
+                    break
+        elif required.kind == "input":
+            for action in original_action_sequence:
+                if action[0] != "assert_input_visible":
+                    continue
+                name = _normalize_target_token(str(action[1] or ""))
+                if not required.target_terms:
+                    represented = True
+                    break
+                if any(
+                    name == _normalize_target_token(target)
+                    for target in required.target_terms
+                ):
+                    represented = True
+                    break
+        elif required.kind == "button":
+            for action in original_action_sequence:
+                if action[0] != "assert_button_visible":
+                    continue
+                target = _normalize_target_token(str(action[1] or ""))
+                text = _normalize_target_token(str(action[2] or "")) if len(action) > 2 else ""
+                if not required.target_terms:
+                    represented = True
+                    break
+                if any(
+                    target == _normalize_target_token(target_term)
+                    or text == _normalize_target_token(target_term)
+                    for target_term in required.target_terms
+                ):
+                    represented = True
+                    break
+        elif required.kind == "checkbox":
+            for action in original_action_sequence:
+                if action[0] != "assert_checkbox_state":
+                    continue
+                if required.ordinal is None:
+                    represented = True
+                    break
+                if len(action) > 1 and str(action[1] or "") == str(required.ordinal):
+                    represented = True
+                    break
+
+        if not represented:
+            missing.append(required)
+
+    if requires_link_navigation:
+        for required in required_assertions:
+            if required.kind != "url" or not required.expected_url:
+                continue
+            expected_destination = normalized_url_key(required.expected_url)
+            represented = any(
+                action[0] == "navigate_link"
+                and len(action) > 1
+                and normalized_url_key(str(action[1] or "")) == expected_destination
+                for action in original_action_sequence
+            )
+            if not represented:
+                missing.append(
+                    RequiredAssertion(
+                        kind="navigation",
+                        description=f"Required link navigation reaches {required.expected_url}",
+                        expected_url=required.expected_url,
+                    )
+                )
+
+    return missing
+
+
+def _canonical_action_matches_required_assertions(
+    extra_action: tuple[Any, ...],
+    required_assertions: list[RequiredAssertion],
+) -> RequiredAssertion | None:
+    action_kind = extra_action[0]
+
+    if action_kind in {"navigate_link", "assert_url"}:
+        destination = normalized_url_key(str(extra_action[1] or "")) if len(extra_action) > 1 else ""
+        if not destination:
+            return None
+        for required in required_assertions:
+            expected_kind = "navigation" if action_kind == "navigate_link" else "url"
+            if required.kind == expected_kind and required.expected_url:
+                if normalized_url_key(required.expected_url) == destination:
+                    return required
+        return None
+
+    if action_kind == "assert_heading_visible":
+        text = _normalize_target_token(str(extra_action[1] or "")) if len(extra_action) > 1 else ""
+        for required in required_assertions:
+            if required.kind != "heading":
+                continue
+            if not required.target_terms:
+                return required
+            for target_term in required.target_terms:
+                normalized_target = _normalize_target_token(target_term)
+                if normalized_target and text == normalized_target:
+                    return required
+        return None
+
+    if action_kind == "assert_input_visible":
+        name = _normalize_target_token(str(extra_action[1] or "")) if len(extra_action) > 1 else ""
+        for required in required_assertions:
+            if required.kind != "input":
+                continue
+            if not required.target_terms:
+                return required
+            if any(
+                _normalize_target_token(target) == name
+                for target in required.target_terms
+            ):
+                return required
+        return None
+
+    if action_kind == "assert_button_visible":
+        target = _normalize_target_token(str(extra_action[1] or "")) if len(extra_action) > 1 else ""
+        text = _normalize_target_token(str(extra_action[2] or "")) if len(extra_action) > 2 else ""
+        for required in required_assertions:
+            if required.kind != "button":
+                continue
+            if not required.target_terms:
+                return required
+            for target_term in required.target_terms:
+                normalized_target = _normalize_target_token(target_term)
+                if normalized_target and (
+                    normalized_target == target
+                    or normalized_target == text
+                ):
+                    return required
+        return None
+
+    if action_kind == "assert_checkbox_state":
+        if len(extra_action) < 2:
+            return None
+        ordinal = str(extra_action[1] or "")
+        for required in required_assertions:
+            if required.kind != "checkbox":
+                continue
+            if required.ordinal is None:
+                return required
+            if ordinal == str(required.ordinal):
+                return required
+        return None
+
+    return None
+
+
+def _blocked_step_matches_required_assertion(
+    step: CompiledAction,
+    required: RequiredAssertion,
+) -> bool:
+    instruction = step.instruction or ""
+    normalized_instruction = _normalize_target_token(instruction)
+
+    if required.kind == "navigation":
+        return bool(_CLICK_LINK_RE.search(instruction))
+    if required.kind == "url":
+        if not required.expected_url:
+            return bool(_URL_RE.search(instruction) or _PATH_RE.search(instruction))
+        return any(
+            normalized_url_key(found_url) == normalized_url_key(required.expected_url)
+            for found_url in _URL_RE.findall(instruction)
+        )
+
+    if required.kind == "heading" and not _HEADING_RE.search(instruction):
+        return False
+    if required.kind == "input" and not _INPUT_RE.search(instruction):
+        return False
+    if required.kind == "button" and not re.search(
+        r"\b(?:button|buttons|action|control|cta)\b",
+        instruction,
+        re.IGNORECASE,
+    ):
+        return False
+    if required.kind == "checkbox" and not _CHECKBOX_RE.search(instruction):
+        return False
+    if required.kind not in {"heading", "input", "button", "checkbox"}:
+        return False
+    if not required.target_terms:
+        return True
+
+    padded_instruction = f" {normalized_instruction} "
+    return any(
+        f" {_normalize_target_token(target)} " in padded_instruction
+        for target in required.target_terms
+        if _normalize_target_token(target)
+    )
+
+
+def _required_assertion_original_position(
+    required: RequiredAssertion,
+    original_compiled_steps: list[CompiledAction],
+    original_action_sequence: tuple[tuple[Any, ...], ...],
+) -> tuple[int, int]:
+    action_position = 0
+    for step_index, step in enumerate(original_compiled_steps):
+        if step.action in {"blocked_ambiguous", "blocked_safety"}:
+            if _blocked_step_matches_required_assertion(step, required):
+                return action_position, step_index
+            continue
+        action_position += len(_canonical_compiled_action_sequence([step]))
+
+    return len(original_action_sequence), len(original_compiled_steps)
+
+
 def validate_regenerated_intent_preserved(
     original_tc: TestCase,
     candidate_tc: TestCase,
@@ -3498,10 +3918,102 @@ def validate_regenerated_intent_preserved(
         if not cand_has_btn_step:
             return False, "Regenerated test dropped original button action/visibility check."
 
-    orig_actions = [s.action for s in orig_compiled if s.action not in {"navigate", "blocked_ambiguous", "blocked_safety"}]
-    for act in orig_actions:
-        if act not in cand_actions:
-            return False, f"Regenerated test dropped original action '{act}'."
+    original_action_sequence = _canonical_compiled_action_sequence(orig_compiled)
+    candidate_action_sequence = _canonical_compiled_action_sequence(
+        cand_compiled,
+        include_blocked=True,
+    )
+    original_has_blocked_action = any(
+        step.action in {"blocked_ambiguous", "blocked_safety"}
+        for step in orig_compiled
+    )
+    candidate_has_meaningful_action = any(
+        action[0] not in {"blocked_ambiguous", "blocked_safety"}
+        for action in candidate_action_sequence
+    )
+    if candidate_action_sequence != original_action_sequence and (
+        original_action_sequence or candidate_has_meaningful_action
+    ):
+        preserved_candidate_indices = _ordered_action_subsequence_indices(
+            original_action_sequence,
+            candidate_action_sequence,
+        )
+        if not original_has_blocked_action or preserved_candidate_indices is None:
+            return (
+                False,
+                "Regenerated test changed the original action sequence, duplicate action count, or action target semantics outside the original intent.",
+            )
+
+        original_required_assertions = extract_required_assertions(
+            original_tc,
+            exploration,
+            compiled_steps=orig_compiled,
+            inspected_urls=inspected_urls,
+            initial_page_url=original_tc.page_url,
+        )
+        if (orig_c.requires_button_assertion or orig_c.expected_button_targets) and not any(
+            required.kind == "button"
+            for required in original_required_assertions
+        ):
+            original_required_assertions.append(
+                RequiredAssertion(
+                    kind="button",
+                    description="Original button/action visibility intent",
+                    target_terms=orig_c.expected_button_targets,
+                )
+            )
+        missing_required_assertions = _missing_required_assertions(
+            original_action_sequence,
+            original_required_assertions,
+            requires_link_navigation=orig_c.requires_link_navigation,
+        )
+        missing_requirement_positions = {
+            id(required): _required_assertion_original_position(
+                required,
+                orig_compiled,
+                original_action_sequence,
+            )
+            for required in missing_required_assertions
+        }
+        preserved_candidate_index_set = set(preserved_candidate_indices)
+
+        extra_action_counts: dict[tuple[Any, ...], int] = {}
+        previous_missing_source_position = -1
+        for candidate_index, extra_action in enumerate(candidate_action_sequence):
+            if candidate_index in preserved_candidate_index_set:
+                continue
+            extra_action_counts[extra_action] = extra_action_counts.get(extra_action, 0) + 1
+            if extra_action_counts[extra_action] > 1:
+                return (
+                    False,
+                    "Regenerated test duplicated an action outside the original intent.",
+                )
+            matched_requirement = _canonical_action_matches_required_assertions(
+                extra_action,
+                missing_required_assertions,
+            )
+            if matched_requirement is None:
+                return (
+                    False,
+                    "Regenerated test added an action or assertion outside the original intent.",
+                )
+            required_slot, required_source_position = missing_requirement_positions[
+                id(matched_requirement)
+            ]
+            candidate_slot = sum(
+                preserved_index < candidate_index
+                for preserved_index in preserved_candidate_indices
+            )
+            if (
+                candidate_slot != required_slot
+                or required_source_position < previous_missing_source_position
+            ):
+                return (
+                    False,
+                    "Regenerated test moved a repaired action outside its original sequence position.",
+                )
+            missing_required_assertions.remove(matched_requirement)
+            previous_missing_source_position = required_source_position
 
     if any(s.check_type for s in orig_compiled) and not any(s.check_type for s in cand_compiled):
         return False, "Regenerated test dropped input type attribute verification."
