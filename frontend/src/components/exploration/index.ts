@@ -7,3 +7,7 @@ export {
   ExplorationEvidenceInspector,
   type ExplorationEvidenceInspectorProps,
 } from "@/components/exploration/ExplorationEvidenceInspector";
+export {
+  ExplorationExecutionResults,
+  type ExplorationExecutionResultsProps,
+} from "@/components/exploration/ExplorationExecutionResults";
