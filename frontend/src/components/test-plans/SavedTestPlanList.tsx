@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 
@@ -121,43 +122,49 @@ function getStatusVariant(
 
 function SavedTestPlanCard({ plan }: { plan: TestPlanSummaryItem }) {
   return (
-    <Card>
-      <CardHeader>
-        <div className="min-w-0">
-          <CardTitle className="break-all font-mono">{plan.url}</CardTitle>
-          <CardDescription>Created {formatDate(plan.created_at)}</CardDescription>
-        </div>
-        <div className="flex shrink-0 flex-wrap justify-end gap-2">
-          <Badge variant={getStatusVariant(plan.status)} dot>
-            {formatStatus(plan.status)}
-          </Badge>
-          {plan.exploration_status ? (
-            <Badge variant={getStatusVariant(plan.exploration_status)}>
-              Exploration: {formatStatus(plan.exploration_status)}
+    <Link
+      href={`/test-plans/${encodeURIComponent(plan.id)}`}
+      aria-label={`View saved test plan for ${plan.url}`}
+      className="block rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+    >
+      <Card className="transition-colors hover:border-slate-300">
+        <CardHeader>
+          <div className="min-w-0">
+            <CardTitle className="break-all font-mono">{plan.url}</CardTitle>
+            <CardDescription>Created {formatDate(plan.created_at)}</CardDescription>
+          </div>
+          <div className="flex shrink-0 flex-wrap justify-end gap-2">
+            <Badge variant={getStatusVariant(plan.status)} dot>
+              {formatStatus(plan.status)}
             </Badge>
-          ) : null}
-        </div>
-      </CardHeader>
-      <CardContent>
-        <p className="text-sm leading-6 text-slate-700">{plan.summary}</p>
-        <dl className="mt-4 grid gap-3 sm:grid-cols-2">
-          <div className="min-w-0 rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
-            <dt className="text-[11px] font-medium uppercase tracking-wide text-slate-500">
-              Test cases
-            </dt>
-            <dd className="mt-1 text-sm font-semibold tabular-nums text-slate-900">
-              {plan.test_cases_count}
-            </dd>
+            {plan.exploration_status ? (
+              <Badge variant={getStatusVariant(plan.exploration_status)}>
+                Exploration: {formatStatus(plan.exploration_status)}
+              </Badge>
+            ) : null}
           </div>
-          <div className="min-w-0 rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
-            <dt className="text-[11px] font-medium uppercase tracking-wide text-slate-500">
-              Model
-            </dt>
-            <dd className="mt-1 break-words text-sm text-slate-900">{plan.model}</dd>
-          </div>
-        </dl>
-      </CardContent>
-    </Card>
+        </CardHeader>
+        <CardContent>
+          <p className="text-sm leading-6 text-slate-700">{plan.summary}</p>
+          <dl className="mt-4 grid gap-3 sm:grid-cols-2">
+            <div className="min-w-0 rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
+              <dt className="text-[11px] font-medium uppercase tracking-wide text-slate-500">
+                Test cases
+              </dt>
+              <dd className="mt-1 text-sm font-semibold tabular-nums text-slate-900">
+                {plan.test_cases_count}
+              </dd>
+            </div>
+            <div className="min-w-0 rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
+              <dt className="text-[11px] font-medium uppercase tracking-wide text-slate-500">
+                Model
+              </dt>
+              <dd className="mt-1 break-words text-sm text-slate-900">{plan.model}</dd>
+            </div>
+          </dl>
+        </CardContent>
+      </Card>
+    </Link>
   );
 }
 
