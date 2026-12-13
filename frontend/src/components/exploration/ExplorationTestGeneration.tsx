@@ -11,6 +11,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/Card";
+import { ExplorationExecutionResults } from "@/components/exploration/ExplorationExecutionResults";
 import { ExplorationTestCaseCard } from "@/components/exploration/ExplorationTestCaseCard";
 import {
   executeTests,
@@ -872,50 +873,13 @@ export function ExplorationTestGeneration({
                 </div>
               ) : null}
 
-              {persistenceWarning && executionSummary ? (
-                <div
-                  role="alert"
-                  className="mt-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs leading-5 text-amber-950"
-                >
-                  <p className="font-semibold">
-                    Execution completed, but history could not be saved.
-                  </p>
-                  <p className="mt-1">
-                    The completed execution summary is available below for this
-                    page session, but may not be available in execution history.
-                  </p>
-                  <p className="mt-1 font-medium">
-                    Passed: {executionSummary.passed_count} | Failed:{" "}
-                    {executionSummary.failed_count} | Blocked:{" "}
-                    {executionSummary.blocked_count}
-                  </p>
-                </div>
-              ) : null}
-
-              {executionState === "success" && executionSummary ? (
-                <div
-                  role="status"
-                  className="mt-3 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-xs leading-5 text-emerald-950"
-                >
-                  <p className="font-semibold">Test execution completed.</p>
-                  <p className="mt-1">
-                    Passed: {executionSummary.passed_count} | Failed:{" "}
-                    {executionSummary.failed_count} | Blocked:{" "}
-                    {executionSummary.blocked_count}
-                  </p>
-                </div>
-              ) : null}
-
-              {executionState === "error" &&
-              !executionError &&
-              executionSummary &&
-              persistenceWarning ? (
-                <p className="mt-2 text-xs text-slate-600">
-                  Execution ID:{" "}
-                  <span className="font-mono">{executionSummary.execution_id}</span>
-                </p>
-              ) : null}
             </div>
+            {executionSummary ? (
+              <ExplorationExecutionResults
+                summary={executionSummary}
+                persistenceWarning={persistenceWarning}
+              />
+            ) : null}
             {generatedTestCases.length > 0 ? (
               <section aria-labelledby="generated-test-cases-heading" className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
