@@ -13,21 +13,31 @@ import {
 } from "@/components/ui/Card";
 import { ExplorationTestCaseCard } from "@/components/exploration/ExplorationTestCaseCard";
 import {
+  executeTests,
   generateTestsFromExploration,
   isApiError,
   type ApiErrorCategory,
 } from "@/lib/api";
 import type {
+  ExecutionSummary,
   GenerateFromExplorationRequest,
+  TestExecutionRequest,
   TestPlan,
   WebsiteExploration,
 } from "@/lib/types/testpilot";
 import { MAX_SCOPE_LENGTH, normalizeScopeInput } from "@/lib/validation/url";
 
 type GenerationState = "idle" | "generating" | "success" | "error";
+type ExecutionState = "idle" | "executing" | "success" | "error" | "cancelled";
 const MAX_SELECTED_TESTS = 12;
 
 interface GenerationError {
+  title: string;
+  message: string;
+  status: number | null;
+}
+
+interface ExecutionError {
   title: string;
   message: string;
   status: number | null;
@@ -115,6 +125,128 @@ function formatGenerationError(error: unknown): GenerationError {
   };
 }
 
+function formatElapsedTime(totalSeconds: number): string {
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = String(totalSeconds % 60).padStart(2, "0");
+  return `${minutes}m ${seconds}s`;
+}
+
+function isExecutionAbortError(error: unknown): boolean {
+  return (
+    (isApiError(error) && error.category === "aborted") ||
+    (typeof error === "object" &&
+      error !== null &&
+      "name" in error &&
+      error.name === "AbortError")
+  );
+}
+
+function formatExecutionError(error: unknown): ExecutionError {
+  if (isApiError(error)) {
+    switch (error.category) {
+      case "aborted":
+        return {
+          title: "Execution request cancelled",
+          message:
+            "Request cancelled in this browser. The backend operation may continue running.",
+          status: error.status,
+        };
+      case "timeout_error":
+        return {
+          title: "Execution timed out",
+          message:
+            "The execution request timed out. The backend operation may still be running; the outcome is unknown.",
+          status: error.status,
+        };
+      case "network_error":
+        return {
+          title: "Backend unavailable",
+          message:
+            "Could not reach the backend. Check your connection and try again.",
+          status: error.status,
+        };
+      case "validation_error":
+        return {
+          title: "Execution request rejected",
+          message:
+            "The selected tests or exploration could not be accepted. Refresh the plan and try again.",
+          status: error.status,
+        };
+      case "lock_timeout":
+        return {
+          title: "Execution could not be saved",
+          message:
+            "Saving the execution was busy. Try again later.",
+          status: error.status,
+        };
+      case "write_failure":
+      case "database_error":
+      case "persistence_error":
+        return {
+          title: "Execution history could not be saved",
+          message:
+            "The execution may have completed, but its history could not be saved.",
+          status: error.status,
+        };
+      case "parse_error":
+        return {
+          title: "Unexpected execution response",
+          message:
+            "The backend returned an unexpected response. Try again if the execution outcome is unclear.",
+          status: error.status,
+        };
+      case "http_error":
+        if (error.status === 404) {
+          return {
+            title: "Saved plan unavailable",
+            message:
+              "The saved exploration or test plan could not be found.",
+            status: error.status,
+          };
+        }
+        if (error.status === 429) {
+          return {
+            title: "Execution service busy",
+            message: "The execution service is busy. Wait briefly and try again.",
+            status: error.status,
+          };
+        }
+        return {
+          title: "Test execution failed",
+          message:
+            error.status !== null && error.status >= 500
+              ? "The backend could not complete the execution. Try again later."
+              : "The execution request failed. Check the selected tests and try again.",
+          status: error.status,
+        };
+    }
+  }
+
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    error.name === "AbortError"
+  ) {
+    return {
+      title: "Execution request cancelled",
+      message:
+        "Request cancelled in this browser. The backend operation may continue running.",
+      status: null,
+    };
+  }
+
+  return {
+    title: "Test execution failed",
+    message: "An unexpected error occurred during test execution. Please try again.",
+    status: null,
+  };
+}
+
 export interface ExplorationTestGenerationProps {
   exploration: WebsiteExploration;
 }
@@ -131,17 +263,39 @@ export function ExplorationTestGeneration({
   const [generationError, setGenerationError] = useState<GenerationError | null>(null);
   const [testPlan, setTestPlan] = useState<TestPlan | null>(null);
   const [selectedTestIds, setSelectedTestIds] = useState<string[]>([]);
+  const [executionState, setExecutionState] =
+    useState<ExecutionState>("idle");
+  const [executionSummary, setExecutionSummary] =
+    useState<ExecutionSummary | null>(null);
+  const [executionError, setExecutionError] =
+    useState<ExecutionError | null>(null);
+  const [persistenceWarning, setPersistenceWarning] = useState(false);
+  const [executionElapsedSeconds, setExecutionElapsedSeconds] = useState(0);
 
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
   const activeControllerRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef(0);
   const previousExplorationIdRef = useRef(exploration.exploration_id);
+  const executionInFlightRef = useRef(false);
+  const activeExecutionControllerRef = useRef<AbortController | null>(null);
+  const executionRequestIdRef = useRef(0);
+  const executionTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const executionStartedAtRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      executionRequestIdRef.current += 1;
+      executionInFlightRef.current = false;
+      activeExecutionControllerRef.current?.abort();
+      activeExecutionControllerRef.current = null;
+      executionStartedAtRef.current = null;
+      if (executionTimerRef.current !== null) {
+        clearInterval(executionTimerRef.current);
+        executionTimerRef.current = null;
+      }
       activeControllerRef.current?.abort();
       activeControllerRef.current = null;
       inFlightRef.current = false;
@@ -155,6 +309,15 @@ export function ExplorationTestGeneration({
 
     previousExplorationIdRef.current = exploration.exploration_id;
     requestIdRef.current += 1;
+    executionRequestIdRef.current += 1;
+    executionInFlightRef.current = false;
+    activeExecutionControllerRef.current?.abort();
+    activeExecutionControllerRef.current = null;
+    executionStartedAtRef.current = null;
+    if (executionTimerRef.current !== null) {
+      clearInterval(executionTimerRef.current);
+      executionTimerRef.current = null;
+    }
     activeControllerRef.current?.abort();
     activeControllerRef.current = null;
     inFlightRef.current = false;
@@ -163,11 +326,20 @@ export function ExplorationTestGeneration({
     setGenerationError(null);
     setScopeError(null);
     setGenerationState("idle");
+    setExecutionState("idle");
+    setExecutionSummary(null);
+    setExecutionError(null);
+    setPersistenceWarning(false);
+    setExecutionElapsedSeconds(0);
   }, [exploration.exploration_id]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (inFlightRef.current || generationState === "generating") {
+    if (
+      inFlightRef.current ||
+      generationState === "generating" ||
+      executionInFlightRef.current
+    ) {
       return;
     }
 
@@ -175,6 +347,20 @@ export function ExplorationTestGeneration({
     setSelectedTestIds([]);
     setGenerationError(null);
     setGenerationState("idle");
+    executionRequestIdRef.current += 1;
+    executionInFlightRef.current = false;
+    activeExecutionControllerRef.current?.abort();
+    activeExecutionControllerRef.current = null;
+    executionStartedAtRef.current = null;
+    if (executionTimerRef.current !== null) {
+      clearInterval(executionTimerRef.current);
+      executionTimerRef.current = null;
+    }
+    setExecutionState("idle");
+    setExecutionSummary(null);
+    setExecutionError(null);
+    setPersistenceWarning(false);
+    setExecutionElapsedSeconds(0);
 
     const scopeValidation = normalizeScopeInput(scopeInput);
     setScopeError(scopeValidation.valid ? null : scopeValidation.error);
@@ -257,6 +443,7 @@ export function ExplorationTestGeneration({
     ? `${scopeHintId} ${scopeErrorId}`
     : scopeHintId;
   const isGenerating = generationState === "generating";
+  const isExecuting = executionState === "executing";
   const hasExplorationId = Boolean(exploration.exploration_id);
   const generatedTestCases = testPlan?.test_cases ?? [];
   const selectionLimitReached = selectedTestIds.length >= MAX_SELECTED_TESTS;
@@ -287,6 +474,141 @@ export function ExplorationTestGeneration({
 
       return [...currentSelection, testId];
     });
+  }
+
+  function stopExecutionTimer(): void {
+    if (executionTimerRef.current !== null) {
+      clearInterval(executionTimerRef.current);
+      executionTimerRef.current = null;
+    }
+    executionStartedAtRef.current = null;
+    if (mountedRef.current) {
+      setExecutionElapsedSeconds(0);
+    }
+  }
+
+  function handleCancelExecution(): void {
+    const controller = activeExecutionControllerRef.current;
+    if (!controller || !executionInFlightRef.current) {
+      return;
+    }
+
+    controller.abort();
+    executionRequestIdRef.current += 1;
+    activeExecutionControllerRef.current = null;
+    executionInFlightRef.current = false;
+    stopExecutionTimer();
+    setExecutionSummary(null);
+    setExecutionError(null);
+    setPersistenceWarning(false);
+    setExecutionState("cancelled");
+  }
+
+  async function handleExecuteSelected(event: FormEvent<HTMLButtonElement>): Promise<void> {
+    event.preventDefault();
+    if (executionInFlightRef.current || executionState === "executing") {
+      return;
+    }
+
+    const explorationId = testPlan?.exploration_id ?? exploration.exploration_id;
+    if (!explorationId) {
+      setExecutionError({
+        title: "Saved exploration unavailable",
+        message:
+          "This exploration does not have an exploration ID, so test execution cannot start.",
+        status: null,
+      });
+      setExecutionState("error");
+      return;
+    }
+
+    const eligibleSelectedIds = selectedTestIds
+      .filter((testId, index, ids) =>
+        ids.indexOf(testId) === index &&
+        generatedTestCases.some(
+          (testCase) =>
+            testCase.test_id === testId &&
+            testCase.execution_readiness === "deterministic_executable" &&
+            testCase.manual_review_required === false,
+        ),
+      )
+      .slice(0, MAX_SELECTED_TESTS);
+
+    if (eligibleSelectedIds.length === 0) {
+      setExecutionError({
+        title: "No eligible tests selected",
+        message:
+          "Select at least one deterministic test without manual-review requirements.",
+        status: null,
+      });
+      setExecutionState("error");
+      return;
+    }
+
+    const payload: TestExecutionRequest = {
+      exploration_id: explorationId,
+      test_ids: eligibleSelectedIds,
+    };
+    const controller = new AbortController();
+    const requestId = executionRequestIdRef.current + 1;
+    executionRequestIdRef.current = requestId;
+    activeExecutionControllerRef.current = controller;
+    executionInFlightRef.current = true;
+    executionStartedAtRef.current = Date.now();
+    setExecutionSummary(null);
+    setExecutionError(null);
+    setPersistenceWarning(false);
+    setExecutionElapsedSeconds(0);
+    setExecutionState("executing");
+
+    executionTimerRef.current = setInterval(() => {
+      if (
+        mountedRef.current &&
+        executionRequestIdRef.current === requestId &&
+        executionStartedAtRef.current !== null
+      ) {
+        setExecutionElapsedSeconds(
+          Math.floor((Date.now() - executionStartedAtRef.current) / 1000),
+        );
+      }
+    }, 1000);
+
+    try {
+      const summary = await executeTests(payload, {
+        signal: controller.signal,
+      });
+      if (!mountedRef.current || executionRequestIdRef.current !== requestId) {
+        return;
+      }
+      setExecutionSummary(summary);
+      setPersistenceWarning(false);
+      setExecutionError(null);
+      setExecutionState("success");
+    } catch (error: unknown) {
+      if (!mountedRef.current || executionRequestIdRef.current !== requestId) {
+        return;
+      }
+
+      if (isApiError(error) && error.hasUnpersistedExecutionSummary) {
+        setExecutionSummary(error.executionSummary);
+        setPersistenceWarning(true);
+        setExecutionError(null);
+        setExecutionState("error");
+      } else {
+        setExecutionSummary(null);
+        setPersistenceWarning(false);
+        setExecutionError(formatExecutionError(error));
+        setExecutionState(
+          isExecutionAbortError(error) ? "cancelled" : "error",
+        );
+      }
+    } finally {
+      if (executionRequestIdRef.current === requestId) {
+        activeExecutionControllerRef.current = null;
+        executionInFlightRef.current = false;
+        stopExecutionTimer();
+      }
+    }
   }
 
   return (
@@ -353,7 +675,7 @@ export function ExplorationTestGeneration({
               <Button
                 type="submit"
                 variant="primary"
-                disabled={isGenerating || !hasExplorationId}
+                disabled={isGenerating || isExecuting || !hasExplorationId}
                 aria-busy={isGenerating}
                 leftIcon={
                   isGenerating ? (
@@ -461,6 +783,139 @@ export function ExplorationTestGeneration({
             <p className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs leading-5 text-amber-900">
               {testPlan.disclaimer}
             </p>
+            <div className="rounded-lg border border-slate-200 bg-slate-50/60 px-3.5 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">
+                    Execute selected tests
+                  </p>
+                  <p className="mt-0.5 text-xs text-slate-500" aria-live="polite">
+                    {selectedTestIds.length} of {MAX_SELECTED_TESTS} tests selected
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="md"
+                  disabled={
+                    isExecuting ||
+                    selectedTestIds.length === 0 ||
+                    !hasExplorationId
+                  }
+                  aria-busy={isExecuting}
+                  onClick={(event) =>
+                    void handleExecuteSelected(event)
+                  }
+                >
+                  {isExecuting
+                    ? "Executing Selected Tests..."
+                    : "Execute Selected Tests"}
+                </Button>
+              </div>
+
+              {isExecuting ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-md border border-indigo-200 bg-indigo-50 px-3 py-2.5"
+                >
+                  <div className="flex items-start gap-2 text-xs leading-5 text-indigo-950">
+                    <span
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-indigo-300 border-t-indigo-600"
+                      aria-hidden="true"
+                    />
+                    <div>
+                      <p className="font-semibold">
+                        Test execution is running. This may take several minutes.
+                      </p>
+                      <p className="mt-0.5 text-indigo-900/80">
+                        Elapsed time: {formatElapsedTime(executionElapsedSeconds)}
+                      </p>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleCancelExecution}
+                    aria-label="Cancel test execution request"
+                  >
+                    Cancel Execution
+                  </Button>
+                </div>
+              ) : null}
+
+              {executionState === "cancelled" ? (
+                <p
+                  role="status"
+                  className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900"
+                >
+                  Request cancelled in this browser. The backend operation may
+                  continue running.
+                </p>
+              ) : null}
+
+              {executionState === "error" && executionError ? (
+                <div
+                  role="alert"
+                  className="mt-3 rounded-md border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs leading-5 text-rose-900"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="font-semibold">{executionError.title}</p>
+                    {executionError.status !== null ? (
+                      <Badge variant="danger">
+                        HTTP {executionError.status}
+                      </Badge>
+                    ) : null}
+                  </div>
+                  <p className="mt-1 text-rose-800">{executionError.message}</p>
+                </div>
+              ) : null}
+
+              {persistenceWarning && executionSummary ? (
+                <div
+                  role="alert"
+                  className="mt-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs leading-5 text-amber-950"
+                >
+                  <p className="font-semibold">
+                    Execution completed, but history could not be saved.
+                  </p>
+                  <p className="mt-1">
+                    The completed execution summary is available below for this
+                    page session, but may not be available in execution history.
+                  </p>
+                  <p className="mt-1 font-medium">
+                    Passed: {executionSummary.passed_count} | Failed:{" "}
+                    {executionSummary.failed_count} | Blocked:{" "}
+                    {executionSummary.blocked_count}
+                  </p>
+                </div>
+              ) : null}
+
+              {executionState === "success" && executionSummary ? (
+                <div
+                  role="status"
+                  className="mt-3 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-xs leading-5 text-emerald-950"
+                >
+                  <p className="font-semibold">Test execution completed.</p>
+                  <p className="mt-1">
+                    Passed: {executionSummary.passed_count} | Failed:{" "}
+                    {executionSummary.failed_count} | Blocked:{" "}
+                    {executionSummary.blocked_count}
+                  </p>
+                </div>
+              ) : null}
+
+              {executionState === "error" &&
+              !executionError &&
+              executionSummary &&
+              persistenceWarning ? (
+                <p className="mt-2 text-xs text-slate-600">
+                  Execution ID:{" "}
+                  <span className="font-mono">{executionSummary.execution_id}</span>
+                </p>
+              ) : null}
+            </div>
             {generatedTestCases.length > 0 ? (
               <section aria-labelledby="generated-test-cases-heading" className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -495,7 +950,7 @@ export function ExplorationTestGeneration({
                     testCase={testCase}
                     selected={selectedTestIds.includes(testCase.test_id)}
                     onSelectionChange={handleSelectionChange}
-                    selectionDisabled={selectionLimitReached}
+                    selectionDisabled={selectionLimitReached || isExecuting}
                   />
                 ))}
               </section>
