@@ -1,7 +1,14 @@
 "use client";
 
+import Link from "next/link";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 
+import {
+  evaluateGenerationGuard,
+  formatOptionalMetadataText,
+  requiresOverwriteConfirmation,
+  type LinkedTestPlanStatus,
+} from "@/components/explorations/explorationDetail";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import {
@@ -24,6 +31,7 @@ import type {
   GenerateFromExplorationRequest,
   TestExecutionRequest,
   TestPlan,
+  TestPlanSummaryItem,
   WebsiteExploration,
 } from "@/lib/types/testpilot";
 import { MAX_SCOPE_LENGTH, normalizeScopeInput } from "@/lib/validation/url";
@@ -32,10 +40,18 @@ type GenerationState = "idle" | "generating" | "success" | "error";
 type ExecutionState = "idle" | "executing" | "success" | "error" | "cancelled";
 const MAX_SELECTED_TESTS = 12;
 
+export type ExplorationExistingPlanStatus =
+  | "unknown"
+  | "loading"
+  | "none"
+  | "exists"
+  | "error";
+
 interface GenerationError {
   title: string;
   message: string;
   status: number | null;
+  canRefreshPlanStatus?: boolean;
 }
 
 interface ExecutionError {
@@ -49,7 +65,7 @@ function getHttpErrorMessage(status: number | null): string {
     case 404:
       return "The saved exploration could not be found.";
     case 409:
-      return "A conflicting request is in progress. Wait briefly and try again.";
+      return "The saved test plan changed concurrently while generation was running. Refresh linked-plan status and review the latest plan before retrying.";
     case 422:
       return "The saved exploration or testing scope was not accepted. Check the scope and try again.";
     case 429:
@@ -58,7 +74,7 @@ function getHttpErrorMessage(status: number | null): string {
     case 503:
       return "The generation service is temporarily unavailable. Try again later.";
     case 504:
-      return "Test generation timed out. The backend operation may still be running.";
+      return "Test generation timed out. The backend operation may still be running; refresh linked-plan status before retrying.";
     default:
       return status !== null && status >= 500
         ? "The backend could not complete test generation. Try again later."
@@ -71,11 +87,11 @@ function formatGenerationError(error: unknown): GenerationError {
     const messages: Record<ApiErrorCategory, string> = {
       validation_error: getHttpErrorMessage(error.status),
       timeout_error:
-        "Test generation timed out. The backend operation may still be running; wait before retrying.",
+        "Test generation timed out. The backend may still have completed and saved the plan; refresh linked-plan status before retrying.",
       network_error:
-        "Could not reach the backend. Check your connection and try again.",
+        "Could not reach the backend. The backend may still have completed test generation; check your connection and refresh linked-plan status before retrying.",
       aborted:
-        "The request was cancelled in this browser. The backend operation may continue running.",
+        "The request was cancelled in this browser. Cancellation does not guarantee server-side rollback; refresh linked-plan status before retrying.",
       parse_error:
         "The backend returned an unexpected response. Try again, and contact support if this continues.",
       http_error: getHttpErrorMessage(error.status),
@@ -89,6 +105,13 @@ function formatGenerationError(error: unknown): GenerationError {
         "The generated plan could not be saved because of a service issue. Try again later.",
     };
 
+    const isConflict = error.status === 409;
+    const isUnknownOutcome =
+      error.category === "timeout_error" ||
+      error.category === "network_error" ||
+      error.category === "aborted" ||
+      error.status === 504;
+
     return {
       title:
         error.category === "aborted"
@@ -97,11 +120,14 @@ function formatGenerationError(error: unknown): GenerationError {
             ? "Generation request timed out"
             : error.category === "network_error"
               ? "Backend unavailable"
-              : error.category === "validation_error"
-                ? "Generation request rejected"
-                : "Test generation failed",
+              : isConflict
+                ? "Saved test plan changed concurrently"
+                : error.category === "validation_error"
+                  ? "Generation request rejected"
+                  : "Test generation failed",
       message: messages[error.category],
       status: error.status,
+      canRefreshPlanStatus: isConflict || isUnknownOutcome,
     };
   }
 
@@ -114,8 +140,9 @@ function formatGenerationError(error: unknown): GenerationError {
     return {
       title: "Generation request cancelled",
       message:
-        "The request was cancelled in this browser. The backend operation may continue running.",
+        "The request was cancelled in this browser. Cancellation does not guarantee server-side rollback; refresh linked-plan status before retrying.",
       status: null,
+      canRefreshPlanStatus: true,
     };
   }
 
@@ -248,22 +275,62 @@ function formatExecutionError(error: unknown): ExecutionError {
   };
 }
 
+function mapExistingPlanStatus(
+  status: ExplorationExistingPlanStatus | undefined,
+): LinkedTestPlanStatus | "unknown" {
+  switch (status) {
+    case undefined:
+      // Live exploration flow omits existingPlanStatus and does not require linked-plan lookup.
+      return "known_none";
+    case "loading":
+      return "loading";
+    case "none":
+      return "known_none";
+    case "exists":
+      return "known_exists";
+    case "error":
+      return "lookup_error";
+    case "unknown":
+    default:
+      return "unknown";
+  }
+}
+
 export interface ExplorationTestGenerationProps {
   exploration: WebsiteExploration;
+  defaultScopeHint?: string;
+  existingPlanStatus?: ExplorationExistingPlanStatus;
+  existingPlan?: TestPlanSummaryItem | null;
+  onExistingPlanRefresh?: () => void;
+  onPlanGenerated?: (testPlan: TestPlan) => void;
 }
 
 export function ExplorationTestGeneration({
   exploration,
+  defaultScopeHint,
+  existingPlanStatus,
+  existingPlan = null,
+  onExistingPlanRefresh,
+  onPlanGenerated,
 }: ExplorationTestGenerationProps) {
   const scopeInputId = useId();
   const scopeHintId = useId();
   const scopeErrorId = useId();
+  const overwriteConfirmId = useId();
   const [scopeInput, setScopeInput] = useState("");
   const [scopeError, setScopeError] = useState<string | null>(null);
   const [generationState, setGenerationState] = useState<GenerationState>("idle");
   const [generationError, setGenerationError] = useState<GenerationError | null>(null);
   const [testPlan, setTestPlan] = useState<TestPlan | null>(null);
   const [selectedTestIds, setSelectedTestIds] = useState<string[]>([]);
+  const overwriteConfirmationKey = `${exploration.exploration_id ?? ""}\u0000${existingPlanStatus ?? ""}\u0000${existingPlan?.id ?? ""}\u0000${existingPlan?.updated_at ?? ""}`;
+  const [overwriteConfirmation, setOverwriteConfirmation] = useState<{
+    key: string;
+    confirmed: boolean;
+  }>({
+    key: overwriteConfirmationKey,
+    confirmed: false,
+  });
   const [executionState, setExecutionState] =
     useState<ExecutionState>("idle");
   const [executionSummary, setExecutionSummary] =
@@ -341,6 +408,32 @@ export function ExplorationTestGeneration({
       generationState === "generating" ||
       executionInFlightRef.current
     ) {
+      return;
+    }
+
+    const submitGuard = evaluateGenerationGuard({
+      linkedPlanStatus: mapExistingPlanStatus(existingPlanStatus),
+      overwriteConfirmed:
+        overwriteConfirmation.key === overwriteConfirmationKey &&
+        overwriteConfirmation.confirmed,
+      hasExplorationId: Boolean(exploration.exploration_id),
+      isGenerating: false,
+      isExecuting: false,
+    });
+    if (!submitGuard.allowed) {
+      setGenerationError({
+        title: submitGuard.requiresOverwriteConfirmation
+          ? "Overwrite confirmation required"
+          : "Test generation blocked",
+        message:
+          submitGuard.helperMessage ??
+          "Test generation cannot run until the existing test plan check completes.",
+        status: null,
+        canRefreshPlanStatus:
+          submitGuard.blockedReason === "lookup_error" ||
+          submitGuard.blockedReason === "lookup_unknown",
+      });
+      setGenerationState("error");
       return;
     }
 
@@ -426,6 +519,11 @@ export function ExplorationTestGeneration({
       setSelectedTestIds([]);
       setTestPlan(response.test_plan);
       setGenerationState("success");
+      setOverwriteConfirmation({
+        key: overwriteConfirmationKey,
+        confirmed: false,
+      });
+      onPlanGenerated?.(response.test_plan);
     } catch (error: unknown) {
       if (!mountedRef.current || requestIdRef.current !== requestId) {
         return;
@@ -446,6 +544,20 @@ export function ExplorationTestGeneration({
   const isGenerating = generationState === "generating";
   const isExecuting = executionState === "executing";
   const hasExplorationId = Boolean(exploration.exploration_id);
+  const showLinkedPlanPanel = existingPlanStatus !== undefined;
+  const mappedPlanStatus = mapExistingPlanStatus(existingPlanStatus);
+  const isOverwriteConfirmed =
+    overwriteConfirmation.key === overwriteConfirmationKey &&
+    overwriteConfirmation.confirmed;
+  const generationGuard = evaluateGenerationGuard({
+    linkedPlanStatus: mappedPlanStatus,
+    overwriteConfirmed: isOverwriteConfirmed,
+    hasExplorationId,
+    isGenerating,
+    isExecuting,
+  });
+  const requiresOverwrite = requiresOverwriteConfirmation(mappedPlanStatus);
+  const formattedDefaultScope = formatOptionalMetadataText(defaultScopeHint, "");
   const generatedTestCases = testPlan?.test_cases ?? [];
   const selectionLimitReached = selectedTestIds.length >= MAX_SELECTED_TESTS;
 
@@ -626,6 +738,132 @@ export function ExplorationTestGeneration({
           <Badge variant="accent">Gemini</Badge>
         </CardHeader>
         <CardContent>
+          {showLinkedPlanPanel && existingPlanStatus === "loading" ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mb-4 flex items-center gap-2.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700"
+            >
+              <span
+                className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-slate-300 border-t-indigo-600"
+                aria-hidden="true"
+              />
+              <span>
+                Checking whether a saved test plan already exists for this
+                exploration...
+              </span>
+            </div>
+          ) : null}
+
+          {showLinkedPlanPanel &&
+          (existingPlanStatus === "error" ||
+            existingPlanStatus === "unknown") ? (
+            <div
+              role="alert"
+              className="mb-4 flex flex-col gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-950 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div>
+                <p className="font-semibold">
+                  Existing test plan status could not be verified
+                </p>
+                <p className="mt-0.5 text-amber-900">
+                  Generation is blocked to prevent overwriting a saved test plan
+                  without confirmation. Refresh linked-plan status to continue.
+                </p>
+              </div>
+              {onExistingPlanRefresh ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={onExistingPlanRefresh}
+                  disabled={isGenerating}
+                >
+                  Refresh Plan Status
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {showLinkedPlanPanel && existingPlanStatus === "none" ? (
+            <div
+              role="status"
+              className="mb-4 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700"
+            >
+              No saved test plan exists for this exploration yet. Initial
+              generation will create and save a new test plan.
+            </div>
+          ) : null}
+
+          {showLinkedPlanPanel && requiresOverwrite ? (
+            <div
+              role="region"
+              aria-label="Existing saved test plan warning"
+              className="mb-4 space-y-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3.5 text-xs leading-5 text-amber-950"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <p className="font-semibold text-amber-950">
+                    Saved test plan already exists
+                  </p>
+                  <p className="mt-1 text-amber-900">
+                    Generating from this page replaces the entire saved test
+                    plan and all of its test cases (resetting verification status
+                    to proposed).
+                  </p>
+                  {existingPlan ? (
+                    <p className="mt-1.5 text-amber-900">
+                      Current saved plan: {existingPlan.test_cases_count}{" "}
+                      {existingPlan.test_cases_count === 1
+                        ? "test case"
+                        : "test cases"}{" "}
+                      &middot; Status:{" "}
+                      <span className="font-medium">{existingPlan.status}</span>
+                    </p>
+                  ) : null}
+                  <p className="mt-1.5 text-amber-900">
+                    Targeted blocked-test regeneration is available on the saved
+                    test plan detail page and repairs blocked or failed cases
+                    without replacing the entire plan.
+                  </p>
+                </div>
+                {existingPlan ? (
+                  <Link
+                    href={`/test-plans/${encodeURIComponent(existingPlan.id)}`}
+                    className="inline-flex h-8 shrink-0 items-center justify-center rounded-md border border-amber-300 bg-white px-3 text-xs font-medium text-amber-950 shadow-xs transition-colors hover:bg-amber-100/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                  >
+                    Open Saved Test Plan
+                  </Link>
+                ) : null}
+              </div>
+
+              <div className="border-t border-amber-200/80 pt-2.5">
+                <label
+                  htmlFor={overwriteConfirmId}
+                  className="flex cursor-pointer items-start gap-2.5 font-medium text-amber-950"
+                >
+                  <input
+                    id={overwriteConfirmId}
+                    type="checkbox"
+                    checked={isOverwriteConfirmed}
+                    disabled={isGenerating || isExecuting}
+                    onChange={(event) =>
+                      setOverwriteConfirmation({
+                        key: overwriteConfirmationKey,
+                        confirmed: event.target.checked,
+                      })
+                    }
+                    className="mt-0.5 h-4 w-4 rounded border-amber-400 text-indigo-600 focus:ring-indigo-600"
+                  />
+                  <span>
+                    I understand that generating a new plan will overwrite the
+                    existing saved test plan and its test cases.
+                  </span>
+                </label>
+              </div>
+            </div>
+          ) : null}
+
           <form onSubmit={handleSubmit} noValidate className="space-y-4">
             <div>
               <label
@@ -661,6 +899,14 @@ export function ExplorationTestGeneration({
                 Use this optional scope to guide generation. Empty values are omitted
                 from the request; provided scope must be 2&ndash;{MAX_SCOPE_LENGTH} characters.
               </p>
+              {formattedDefaultScope ? (
+                <p className="mt-1 text-xs text-slate-600">
+                  Saved exploration scope used if left blank:{" "}
+                  <span className="font-medium text-slate-800">
+                    {formattedDefaultScope}
+                  </span>
+                </p>
+              ) : null}
               {scopeError ? (
                 <p
                   id={scopeErrorId}
@@ -676,7 +922,9 @@ export function ExplorationTestGeneration({
               <Button
                 type="submit"
                 variant="primary"
-                disabled={isGenerating || isExecuting || !hasExplorationId}
+                disabled={
+                  isGenerating || isExecuting || !generationGuard.allowed
+                }
                 aria-busy={isGenerating}
                 leftIcon={
                   isGenerating ? (
@@ -687,11 +935,23 @@ export function ExplorationTestGeneration({
                   ) : null
                 }
               >
-                {isGenerating ? "Generating Test Cases..." : "Generate Test Cases"}
+                {isGenerating
+                  ? "Generating Test Cases..."
+                  : requiresOverwrite
+                    ? "Replace Saved Test Plan"
+                    : "Generate Test Cases"}
               </Button>
               {!hasExplorationId ? (
                 <span className="text-xs text-slate-500">
                   A saved exploration ID is required for generation.
+                </span>
+              ) : showLinkedPlanPanel &&
+                !generationGuard.allowed &&
+                generationGuard.helperMessage &&
+                !isGenerating &&
+                !isExecuting ? (
+                <span className="text-xs text-slate-600">
+                  {generationGuard.helperMessage}
                 </span>
               ) : null}
             </div>
@@ -711,15 +971,28 @@ export function ExplorationTestGeneration({
           {generationState === "error" && generationError ? (
             <div
               role="alert"
-              className="mt-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs leading-5 text-rose-900"
+              className="mt-4 flex flex-col gap-3 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs leading-5 text-rose-900 sm:flex-row sm:items-center sm:justify-between"
             >
-              <div className="flex flex-wrap items-center gap-2">
-                <p className="font-semibold">{generationError.title}</p>
-                {generationError.status !== null ? (
-                  <Badge variant="danger">HTTP {generationError.status}</Badge>
-                ) : null}
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="font-semibold">{generationError.title}</p>
+                  {generationError.status !== null ? (
+                    <Badge variant="danger">HTTP {generationError.status}</Badge>
+                  ) : null}
+                </div>
+                <p className="mt-1 text-rose-800">{generationError.message}</p>
               </div>
-              <p className="mt-1 text-rose-800">{generationError.message}</p>
+              {generationError.canRefreshPlanStatus && onExistingPlanRefresh ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={onExistingPlanRefresh}
+                  disabled={isGenerating}
+                >
+                  Refresh Plan Status
+                </Button>
+              ) : null}
             </div>
           ) : null}
         </CardContent>
