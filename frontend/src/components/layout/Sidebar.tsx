@@ -8,6 +8,7 @@ import {
   BrandMarkIcon,
   ChecklistIcon,
   CloseIcon,
+  CompassIcon,
   FolderIcon,
   OverviewIcon,
   PlayActivityIcon,
@@ -25,6 +26,8 @@ function renderNavIcon(icon: NavIconKey) {
       return <OverviewIcon className={cls} aria-hidden="true" />;
     case "projects":
       return <FolderIcon className={cls} aria-hidden="true" />;
+    case "explorations":
+      return <CompassIcon className={cls} aria-hidden="true" />;
     case "testPlans":
       return <ChecklistIcon className={cls} aria-hidden="true" />;
     case "executions":

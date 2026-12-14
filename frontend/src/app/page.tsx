@@ -1,3 +1,5 @@
+import Link from "next/link";
+
 import { ExplorationWorkflow } from "@/components/exploration";
 import {
   ChecklistIcon,
@@ -100,6 +102,14 @@ export default function OverviewPage() {
                 Inspected pages, verified DOM selectors, and provenance records will
                 be listed here.
               </p>
+              <div className="mt-4">
+                <Link
+                  href="/explorations"
+                  className="inline-flex h-8 items-center justify-center rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 shadow-xs transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                >
+                  Browse Saved Explorations
+                </Link>
+              </div>
             </div>
           </CardContent>
         </Card>
