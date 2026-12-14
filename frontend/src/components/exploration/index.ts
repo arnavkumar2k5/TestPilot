@@ -8,6 +8,40 @@ export {
   type ExplorationEvidenceInspectorProps,
 } from "@/components/exploration/ExplorationEvidenceInspector";
 export {
+  ExplorationTestCaseCard,
+  type ExplorationTestCaseCardProps,
+} from "@/components/exploration/ExplorationTestCaseCard";
+export {
+  ExplorationTestGeneration,
+  type ExplorationExistingPlanStatus,
+  type ExplorationTestGenerationProps,
+} from "@/components/exploration/ExplorationTestGeneration";
+export {
+  GeneratedTestPlanSection,
+  type GeneratedTestPlanSectionProps,
+} from "@/components/exploration/GeneratedTestPlanSection";
+export {
   ExplorationExecutionResults,
   type ExplorationExecutionResultsProps,
 } from "@/components/exploration/ExplorationExecutionResults";
+export {
+  DEFAULT_WORKFLOW_MODE,
+  MAX_SELECTED_TESTS,
+  WORKFLOW_MODE_OPTIONS,
+  deriveCombinedResponseOutcome,
+  filterEligibleTestIds,
+  formatCombinedWorkflowError,
+  formatUrlOnlyGenerationError,
+  getSafeWebsiteValidationDetails,
+  getTestPlanExecutionCapability,
+  getWorkflowModeOption,
+  isAbortError,
+  isExecutableTestCase,
+  parseWorkflowMode,
+  type CombinedResponseOutcome,
+  type PlanExecutionMode,
+  type TestPlanExecutionCapability,
+  type WorkflowError,
+  type WorkflowMode,
+  type WorkflowModeOption,
+} from "@/components/exploration/workflowGeneration";
