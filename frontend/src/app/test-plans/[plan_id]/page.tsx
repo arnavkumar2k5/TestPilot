@@ -8,7 +8,14 @@ import { SavedTestPlanDetail } from "@/components/test-plans/SavedTestPlanDetail
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Badge, Button, Card, CardContent } from "@/components/ui";
 import { getTestPlan, isApiError, type ApiError } from "@/lib/api";
-import type { TestPlanDetail } from "@/lib/types/testpilot";
+import type {
+  RegenerateBlockedTestsResponse,
+  TestPlanDetail,
+} from "@/lib/types/testpilot";
+import {
+  fetchRefreshedTestPlanDetail,
+  mergeRegenerationResponse,
+} from "@/components/test-plans/regeneration";
 
 interface DetailError {
   title: string;
@@ -96,17 +103,26 @@ export default function SavedTestPlanDetailPage() {
     status: "loading",
   }));
   const [retryKey, setRetryKey] = useState(0);
+  const [refreshingMetadata, setRefreshingMetadata] = useState(false);
+  const [metadataRefreshError, setMetadataRefreshError] = useState<string | null>(
+    null,
+  );
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0);
+  const refreshIdRef = useRef(0);
   const activeControllerRef = useRef<AbortController | null>(null);
+  const activeRefreshControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       requestIdRef.current += 1;
+      refreshIdRef.current += 1;
       activeControllerRef.current?.abort();
       activeControllerRef.current = null;
+      activeRefreshControllerRef.current?.abort();
+      activeRefreshControllerRef.current = null;
     };
   }, []);
 
@@ -118,14 +134,19 @@ export default function SavedTestPlanDetailPage() {
     const controller = new AbortController();
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
+    refreshIdRef.current += 1;
     activeControllerRef.current?.abort();
     activeControllerRef.current = controller;
+    activeRefreshControllerRef.current?.abort();
+    activeRefreshControllerRef.current = null;
 
     void getTestPlan(planId, { signal: controller.signal })
       .then((detail) => {
         if (!mountedRef.current || requestIdRef.current !== requestId) {
           return;
         }
+        setRefreshingMetadata(false);
+        setMetadataRefreshError(null);
         setRequestState({ planId, status: "success", detail });
       })
       .catch((caught: unknown) => {
@@ -136,6 +157,8 @@ export default function SavedTestPlanDetailPage() {
         ) {
           return;
         }
+        setRefreshingMetadata(false);
+        setMetadataRefreshError(null);
         setRequestState({
           planId,
           status: "error",
@@ -182,8 +205,86 @@ export default function SavedTestPlanDetailPage() {
     if (loading || missingPlanId) {
       return;
     }
+    setRefreshingMetadata(false);
+    setMetadataRefreshError(null);
     setRequestState({ planId, status: "loading" });
     setRetryKey((current) => current + 1);
+  }
+
+  function refreshSavedDetail(
+    baseDetail: TestPlanDetail,
+    response: RegenerateBlockedTestsResponse | null,
+  ): void {
+    if (!planId) {
+      return;
+    }
+    const loadRequestId = requestIdRef.current;
+    const refreshId = refreshIdRef.current + 1;
+    refreshIdRef.current = refreshId;
+    activeRefreshControllerRef.current?.abort();
+    const controller = new AbortController();
+    activeRefreshControllerRef.current = controller;
+
+    setRefreshingMetadata(true);
+    setMetadataRefreshError(null);
+
+    void fetchRefreshedTestPlanDetail(planId, baseDetail, response, (id) =>
+      getTestPlan(id, { signal: controller.signal }),
+    )
+      .then((result) => {
+        if (
+          !mountedRef.current ||
+          requestIdRef.current !== loadRequestId ||
+          refreshIdRef.current !== refreshId ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
+        if (result.refreshed) {
+          setRequestState((current) => {
+            if (current.planId !== planId || current.status !== "success") {
+              return current;
+            }
+            return { planId, status: "success", detail: result.detail };
+          });
+        } else {
+          setMetadataRefreshError(
+            "The plan was regenerated, but refreshed server timestamps could not be loaded.",
+          );
+        }
+      })
+      .catch(() => {
+        // Ignore abort errors triggered on unmount or superseded loads.
+      })
+      .finally(() => {
+        if (
+          mountedRef.current &&
+          refreshIdRef.current === refreshId &&
+          activeRefreshControllerRef.current === controller
+        ) {
+          activeRefreshControllerRef.current = null;
+          setRefreshingMetadata(false);
+        }
+      });
+  }
+
+  function handleRegenerationSuccess(
+    response: RegenerateBlockedTestsResponse,
+  ): void {
+    if (requestState.planId !== planId || requestState.status !== "success") {
+      return;
+    }
+    const currentDetail = requestState.detail;
+    setRequestState((current) => {
+      if (current.planId !== planId || current.status !== "success") {
+        return current;
+      }
+      return {
+        ...current,
+        detail: mergeRegenerationResponse(current.detail, response),
+      };
+    });
+    refreshSavedDetail(currentDetail, response);
   }
 
   return (
@@ -259,7 +360,13 @@ export default function SavedTestPlanDetailPage() {
       ) : null}
 
       {!loading && !error && detail ? (
-        <SavedTestPlanDetail detail={detail} />
+        <SavedTestPlanDetail
+          detail={detail}
+          refreshingMetadata={refreshingMetadata}
+          metadataRefreshError={metadataRefreshError}
+          onRetryMetadataRefresh={() => refreshSavedDetail(detail, null)}
+          onRegenerationSuccess={handleRegenerationSuccess}
+        />
       ) : null}
     </div>
   );

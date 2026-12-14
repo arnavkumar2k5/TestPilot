@@ -1,6 +1,18 @@
-import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui";
+import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui";
+import { BlockedTestRegeneration } from "@/components/test-plans/BlockedTestRegeneration";
 import { SavedTestCaseCard } from "@/components/test-plans/SavedTestCaseCard";
-import type { TestPlanDetail } from "@/lib/types/testpilot";
+import type {
+  RegenerateBlockedTestsResponse,
+  TestPlanDetail,
+} from "@/lib/types/testpilot";
+
+interface SavedTestPlanDetailProps {
+  detail: TestPlanDetail;
+  refreshingMetadata?: boolean;
+  metadataRefreshError?: string | null;
+  onRetryMetadataRefresh?: () => void;
+  onRegenerationSuccess: (response: RegenerateBlockedTestsResponse) => void;
+}
 
 function formatLabel(value: string): string {
   return value
@@ -52,7 +64,13 @@ function MetadataField({ label, value }: { label: string; value: string }) {
   );
 }
 
-export function SavedTestPlanDetail({ detail }: { detail: TestPlanDetail }) {
+export function SavedTestPlanDetail({
+  detail,
+  refreshingMetadata = false,
+  metadataRefreshError = null,
+  onRetryMetadataRefresh,
+  onRegenerationSuccess,
+}: SavedTestPlanDetailProps) {
   const plan = detail.test_plan;
   const explorationId = detail.exploration_id ?? plan.exploration_id;
   const explorationStatus = detail.exploration_status ?? plan.exploration_status;
@@ -81,7 +99,40 @@ export function SavedTestPlanDetail({ detail }: { detail: TestPlanDetail }) {
             ) : null}
           </div>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-4">
+          {refreshingMetadata ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3.5 py-2 text-xs text-indigo-900"
+            >
+              <span
+                aria-hidden="true"
+                className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-indigo-200 border-t-indigo-700"
+              />
+              Refreshing saved plan metadata...
+            </div>
+          ) : null}
+
+          {metadataRefreshError ? (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900"
+            >
+              <span>{metadataRefreshError}</span>
+              {onRetryMetadataRefresh ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={onRetryMetadataRefresh}
+                >
+                  Refresh metadata
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+
           <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <MetadataField label="URL" value={detail.url} />
             <MetadataField label="Scope" value={plan.scope} />
@@ -152,6 +203,13 @@ export function SavedTestPlanDetail({ detail }: { detail: TestPlanDetail }) {
           </Card>
         )}
       </section>
+
+      <BlockedTestRegeneration
+        testPlanId={detail.id}
+        explorationId={explorationId}
+        plan={plan}
+        onSuccess={onRegenerationSuccess}
+      />
     </div>
   );
 }
