@@ -490,6 +490,11 @@ export interface ListTestPlansQuery extends PaginationQuery {
   exploration_id?: string;
 }
 
+export interface ListExplorationsQuery extends PaginationQuery {
+  project_id?: string;
+  status?: string;
+}
+
 export interface ListExecutionsQuery extends PaginationQuery {
   project_id?: string;
   exploration_id?: string;

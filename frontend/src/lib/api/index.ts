@@ -20,7 +20,11 @@ export {
   listProjectExplorations,
   listProjects,
 } from "@/lib/api/projects";
-export { getExploration, runExploration } from "@/lib/api/explorations";
+export {
+  getExploration,
+  listExplorations,
+  runExploration,
+} from "@/lib/api/explorations";
 export {
   generateTestPlan,
   generateTestsFromExploration,
