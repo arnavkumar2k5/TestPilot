@@ -435,6 +435,55 @@ class PersistenceRepository:
             exploration=detail.exploration,
         )
 
+    def _to_exploration_summary_item(self, row: ExplorationRecord) -> ExplorationSummaryItem:
+        return ExplorationSummaryItem(
+            id=row.id,
+            project_id=row.project_id,
+            exploration_id=row.exploration_id,
+            url=row.url,
+            scope=row.scope,
+            status=row.status,
+            inspection_performed=row.inspection_performed,
+            authentication_required=row.authentication_required,
+            pages_count=row.pages_count,
+            links_count=row.links_count,
+            forms_count=row.forms_count,
+            run_id=row.run_id,
+            steps_taken=row.steps_taken,
+            duration_seconds=row.duration_seconds,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
+
+    def list_explorations(
+        self,
+        *,
+        project_id: uuid.UUID | None = None,
+        status_filter: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[ExplorationSummaryItem], int]:
+        stmt = sa.select(ExplorationRecord)
+        count_stmt = sa.select(sa.func.count()).select_from(ExplorationRecord)
+        if project_id is not None:
+            stmt = stmt.where(ExplorationRecord.project_id == project_id)
+            count_stmt = count_stmt.where(ExplorationRecord.project_id == project_id)
+        if status_filter is not None:
+            cleaned_status = status_filter.strip().lower()
+            if cleaned_status:
+                stmt = stmt.where(ExplorationRecord.status == cleaned_status)
+                count_stmt = count_stmt.where(ExplorationRecord.status == cleaned_status)
+
+        total = int(self.session.scalar(count_stmt) or 0)
+        rows = list(
+            self.session.scalars(
+                stmt.order_by(ExplorationRecord.created_at.desc(), ExplorationRecord.id.desc())
+                .limit(limit)
+                .offset(offset)
+            ).all()
+        )
+        return [self._to_exploration_summary_item(r) for r in rows], total
+
     def list_project_explorations(
         self,
         project_id: uuid.UUID,
@@ -462,28 +511,7 @@ class PersistenceRepository:
                 .offset(offset)
             ).all()
         )
-        items = [
-            ExplorationSummaryItem(
-                id=r.id,
-                project_id=r.project_id,
-                exploration_id=r.exploration_id,
-                url=r.url,
-                scope=r.scope,
-                status=r.status,
-                inspection_performed=r.inspection_performed,
-                authentication_required=r.authentication_required,
-                pages_count=r.pages_count,
-                links_count=r.links_count,
-                forms_count=r.forms_count,
-                run_id=r.run_id,
-                steps_taken=r.steps_taken,
-                duration_seconds=r.duration_seconds,
-                created_at=r.created_at,
-                updated_at=r.updated_at,
-            )
-            for r in rows
-        ]
-        return items, total
+        return [self._to_exploration_summary_item(r) for r in rows], total
 
     def save_test_plan(
         self,

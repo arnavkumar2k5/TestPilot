@@ -914,6 +914,36 @@ def create_app() -> FastAPI:
         )
 
     @application.get(
+        "/api/explorations",
+        response_model=PaginatedExplorationsResponse,
+        tags=["Website Exploration"],
+        summary="List saved explorations with pagination",
+    )
+    async def list_explorations(
+        project_id: UUID | None = Query(default=None),
+        status_filter: str | None = Query(default=None, alias="status"),
+        limit: int = Query(default=20, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+        db: Session = Depends(get_db),
+    ) -> PaginatedExplorationsResponse:
+        try:
+            items, total = PersistenceRepository(db).list_explorations(
+                project_id=project_id,
+                status_filter=status_filter,
+                limit=limit,
+                offset=offset,
+            )
+        except PersistenceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        return PaginatedExplorationsResponse(
+            items=items,
+            total=total,
+            limit=limit,
+            offset=offset,
+            has_more=(offset + len(items)) < total,
+        )
+
+    @application.get(
         "/api/explorations/{exploration_id}",
         response_model=ExplorationDetail,
         tags=["Website Exploration"],
