@@ -171,6 +171,7 @@ export interface ExplorationTestGenerationProps {
   onExistingPlanRefresh?: () => void;
   onPlanGenerated?: (testPlan: TestPlan) => void;
   onExecutionRunningChange?: (running: boolean) => void;
+  onDashboardRefresh?: () => void;
 }
 
 export function ExplorationTestGeneration({
@@ -181,6 +182,7 @@ export function ExplorationTestGeneration({
   onExistingPlanRefresh,
   onPlanGenerated,
   onExecutionRunningChange,
+  onDashboardRefresh,
 }: ExplorationTestGenerationProps) {
   const scopeInputId = useId();
   const scopeHintId = useId();
@@ -357,6 +359,7 @@ export function ExplorationTestGeneration({
         confirmed: false,
       });
       onPlanGenerated?.(response.test_plan);
+      void onDashboardRefresh?.();
     } catch (error: unknown) {
       if (!mountedRef.current || requestIdRef.current !== requestId) {
         return;
@@ -673,6 +676,7 @@ export function ExplorationTestGeneration({
           testPlan={testPlan}
           fallbackExplorationId={exploration.exploration_id}
           onExecutionRunningChange={handleExecutionRunningChange}
+          onDashboardRefresh={onDashboardRefresh}
         />
       ) : null}
     </section>

@@ -177,6 +177,7 @@ export interface GeneratedTestPlanSectionProps {
   onUpgradeToExploration?: () => void;
   upgradeDisabled?: boolean;
   onExecutionRunningChange?: (running: boolean) => void;
+  onDashboardRefresh?: () => void;
 }
 
 export function GeneratedTestPlanSection({
@@ -185,6 +186,7 @@ export function GeneratedTestPlanSection({
   onUpgradeToExploration,
   upgradeDisabled = false,
   onExecutionRunningChange,
+  onDashboardRefresh,
 }: GeneratedTestPlanSectionProps) {
   const [selectionState, setSelectionState] = useState<PlanSelectionState>(
     () => ({
@@ -409,6 +411,7 @@ export function GeneratedTestPlanSection({
         persistenceWarning: false,
         elapsedSeconds: 0,
       });
+      void onDashboardRefresh?.();
     } catch (error: unknown) {
       if (!mountedRef.current || executionRequestIdRef.current !== requestId) {
         return;

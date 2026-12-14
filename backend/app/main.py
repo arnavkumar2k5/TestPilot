@@ -24,6 +24,7 @@ from app.runtime import (
 
 configure_windows_event_loop_policy()
 from app.schemas import (
+    DashboardSummaryResponse,
     ExecutionDetail,
     ExecutionSummary,
     ExplorationDetail,
@@ -245,6 +246,25 @@ def create_app() -> FastAPI:
             "gemini_model": app_settings.gemini_model,
             "tinyfish_configured": bool(app_settings.tinyfish_api_key),
         }
+
+    @application.get(
+        "/api/dashboard/summary",
+        response_model=DashboardSummaryResponse,
+        tags=["Dashboard"],
+        summary="Retrieve global persisted dashboard statistics",
+    )
+    async def get_dashboard_summary(
+        db: Session = Depends(get_db),
+    ) -> DashboardSummaryResponse:
+        try:
+            return PersistenceRepository(db).get_dashboard_summary()
+        except SQLAlchemyError as exc:
+            logger.exception("Database error retrieving dashboard summary")
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Dashboard summary is temporarily unavailable.",
+            ) from exc
 
     @application.post(
         "/api/tests/generate",

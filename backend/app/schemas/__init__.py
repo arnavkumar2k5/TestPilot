@@ -18,6 +18,9 @@ from app.schemas.exploration import (
     WebsiteExploration,
 )
 from app.schemas.persistence import (
+    DashboardExecutionRunCounts,
+    DashboardSummaryResponse,
+    DashboardTestCaseOutcomeCounts,
     EvidenceMetadataItem,
     ExecutionDetail,
     ExecutionHistoryItem,
@@ -91,6 +94,9 @@ __all__ = [
     "AccessibleNameSource",
     "ButtonInfo",
     "CheckboxInfo",
+    "DashboardExecutionRunCounts",
+    "DashboardSummaryResponse",
+    "DashboardTestCaseOutcomeCounts",
     "EvidenceMetadataItem",
     "EvidenceProvenance",
     "ExecutionDetail",

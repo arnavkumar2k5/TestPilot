@@ -137,6 +137,42 @@ class ExecutionDetail(ExecutionHistoryItem):
     evidence: list[EvidenceMetadataItem] = Field(default_factory=list)
 
 
+class DashboardExecutionRunCounts(BaseModel):
+    """Global execution-run counts grouped by persisted run status."""
+
+    passed: int = 0
+    failed: int = 0
+    blocked: int = 0
+    partial: int = 0
+    error: int = 0
+    other: int = 0
+
+
+class DashboardTestCaseOutcomeCounts(BaseModel):
+    """Global test-case outcomes recorded by execution runs."""
+
+    passed: int = 0
+    failed: int = 0
+    blocked: int = 0
+    skipped: int = 0
+    error: int = 0
+    other: int = 0
+
+
+class DashboardSummaryResponse(BaseModel):
+    """Global persisted statistics and the most recent exploration/execution records."""
+
+    total_projects: int
+    total_explorations: int
+    total_test_plans: int
+    total_test_cases: int
+    total_executions: int
+    execution_runs_by_status: DashboardExecutionRunCounts
+    test_case_outcomes: DashboardTestCaseOutcomeCounts
+    recent_explorations: list[ExplorationSummaryItem]
+    recent_executions: list[ExecutionHistoryItem]
+
+
 class PaginatedProjectsResponse(BaseModel):
     items: list[ProjectSummary]
     total: int

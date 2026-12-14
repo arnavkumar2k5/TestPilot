@@ -462,6 +462,36 @@ export interface ExecutionHistoryItem {
   updated_at: string;
 }
 
+export interface DashboardExecutionRunCounts {
+  passed: number;
+  failed: number;
+  blocked: number;
+  partial: number;
+  error: number;
+  other: number;
+}
+
+export interface DashboardTestCaseOutcomeCounts {
+  passed: number;
+  failed: number;
+  blocked: number;
+  skipped: number;
+  error: number;
+  other: number;
+}
+
+export interface DashboardSummaryResponse {
+  total_projects: number;
+  total_explorations: number;
+  total_test_plans: number;
+  total_test_cases: number;
+  total_executions: number;
+  execution_runs_by_status: DashboardExecutionRunCounts;
+  test_case_outcomes: DashboardTestCaseOutcomeCounts;
+  recent_explorations: ExplorationSummaryItem[];
+  recent_executions: ExecutionHistoryItem[];
+}
+
 export interface ExecutionDetail extends ExecutionHistoryItem {
   summary: ExecutionSummary;
   evidence: EvidenceMetadataItem[];

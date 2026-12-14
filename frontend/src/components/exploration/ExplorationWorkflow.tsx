@@ -175,7 +175,13 @@ function formatElapsedTime(totalSeconds: number): string {
   return `${minutes}m ${seconds}s`;
 }
 
-export function ExplorationWorkflow() {
+export interface ExplorationWorkflowProps {
+  onDashboardRefresh?: () => void;
+}
+
+export function ExplorationWorkflow({
+  onDashboardRefresh,
+}: ExplorationWorkflowProps) {
   const urlInputId = useId();
   const urlHintId = useId();
   const urlErrorId = useId();
@@ -347,6 +353,7 @@ export function ExplorationWorkflow() {
           sourceScope: normalizedScopeText,
         });
         setRequestStatus("completed");
+        void onDashboardRefresh?.();
         return;
       }
 
@@ -363,6 +370,7 @@ export function ExplorationWorkflow() {
           sourceScope: normalizedScopeText,
         });
         setRequestStatus("completed");
+        void onDashboardRefresh?.();
         return;
       }
 
@@ -381,6 +389,7 @@ export function ExplorationWorkflow() {
           testPlan: derived.testPlan,
         });
         setRequestStatus("completed");
+        void onDashboardRefresh?.();
         return;
       }
 
@@ -393,6 +402,7 @@ export function ExplorationWorkflow() {
           message: derived.message,
         });
         setRequestStatus("completed");
+        void onDashboardRefresh?.();
         return;
       }
 
@@ -743,6 +753,7 @@ export function ExplorationWorkflow() {
             testPlan={outcome.testPlan}
             fallbackExplorationId={outcome.exploration.exploration_id}
             onExecutionRunningChange={setIsChildExecutionRunning}
+            onDashboardRefresh={onDashboardRefresh}
           />
         </>
       ) : null}
@@ -763,6 +774,7 @@ export function ExplorationWorkflow() {
             exploration={outcome.exploration}
             defaultScopeHint={outcome.sourceScope}
             onExecutionRunningChange={setIsChildExecutionRunning}
+            onDashboardRefresh={onDashboardRefresh}
           />
         </>
       ) : null}
@@ -776,6 +788,7 @@ export function ExplorationWorkflow() {
             exploration={outcome.exploration}
             defaultScopeHint={outcome.sourceScope}
             onExecutionRunningChange={setIsChildExecutionRunning}
+            onDashboardRefresh={onDashboardRefresh}
           />
         </>
       ) : null}
@@ -786,6 +799,7 @@ export function ExplorationWorkflow() {
           testPlan={outcome.testPlan}
           onUpgradeToExploration={handleUpgradeToCombined}
           upgradeDisabled={controlsDisabled}
+          onDashboardRefresh={onDashboardRefresh}
         />
       ) : null}
     </section>

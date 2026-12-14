@@ -25,6 +25,9 @@ from app.db.models import (
 )
 from app.schemas.exploration import WebsiteExploration
 from app.schemas.persistence import (
+    DashboardExecutionRunCounts,
+    DashboardSummaryResponse,
+    DashboardTestCaseOutcomeCounts,
     EvidenceMetadataItem,
     ExecutionDetail,
     ExecutionHistoryItem,
@@ -169,6 +172,106 @@ class PersistenceRepository:
 
     def __init__(self, session: Session) -> None:
         self.session = session
+
+    def get_dashboard_summary(self) -> DashboardSummaryResponse:
+        """Return global persisted counts, grouped outcomes, and the five newest records."""
+        total_projects = int(
+            self.session.scalar(
+                sa.select(sa.func.coalesce(sa.func.count(), 0)).select_from(Project)
+            )
+            or 0
+        )
+        total_explorations = int(
+            self.session.scalar(
+                sa.select(sa.func.coalesce(sa.func.count(), 0)).select_from(ExplorationRecord)
+            )
+            or 0
+        )
+        total_test_plans = int(
+            self.session.scalar(
+                sa.select(sa.func.coalesce(sa.func.count(), 0)).select_from(TestPlanRecord)
+            )
+            or 0
+        )
+        total_test_cases = int(
+            self.session.scalar(
+                sa.select(
+                    sa.func.coalesce(sa.func.sum(TestPlanRecord.test_cases_count), 0)
+                ).select_from(TestPlanRecord)
+            )
+            or 0
+        )
+        total_executions = int(
+            self.session.scalar(
+                sa.select(
+                    sa.func.coalesce(sa.func.count(), 0)
+                ).select_from(TestExecutionRecord)
+            )
+            or 0
+        )
+
+        execution_status_values = {"passed", "failed", "blocked", "partial", "error"}
+        execution_counts = {name: 0 for name in (*execution_status_values, "other")}
+        execution_groups = self.session.execute(
+            sa.select(TestExecutionRecord.status, sa.func.count())
+            .group_by(TestExecutionRecord.status)
+        ).all()
+        for status_value, count in execution_groups:
+            key = status_value if status_value in execution_status_values else "other"
+            execution_counts[key] += int(count)
+
+        test_case_status_values = {"passed", "failed", "blocked", "skipped", "error"}
+        test_case_counts = {name: 0 for name in (*test_case_status_values, "other")}
+        case_outcomes = (
+            sa.select(
+                TestStepResultRecord.execution_record_id.label("execution_record_id"),
+                TestStepResultRecord.test_id.label("test_id"),
+                sa.func.min(TestStepResultRecord.test_status).label("test_status"),
+            )
+            .group_by(
+                TestStepResultRecord.execution_record_id,
+                TestStepResultRecord.test_id,
+            )
+            .subquery()
+        )
+        test_case_groups = self.session.execute(
+            sa.select(case_outcomes.c.test_status, sa.func.count())
+            .group_by(case_outcomes.c.test_status)
+        ).all()
+        for status_value, count in test_case_groups:
+            key = status_value if status_value in test_case_status_values else "other"
+            test_case_counts[key] += int(count)
+
+        recent_explorations = list(
+            self.session.scalars(
+                sa.select(ExplorationRecord)
+                .order_by(ExplorationRecord.created_at.desc(), ExplorationRecord.id.desc())
+                .limit(5)
+            ).all()
+        )
+        recent_executions = list(
+            self.session.scalars(
+                sa.select(TestExecutionRecord)
+                .order_by(TestExecutionRecord.created_at.desc(), TestExecutionRecord.id.desc())
+                .limit(5)
+            ).all()
+        )
+
+        return DashboardSummaryResponse(
+            total_projects=total_projects,
+            total_explorations=total_explorations,
+            total_test_plans=total_test_plans,
+            total_test_cases=total_test_cases,
+            total_executions=total_executions,
+            execution_runs_by_status=DashboardExecutionRunCounts(**execution_counts),
+            test_case_outcomes=DashboardTestCaseOutcomeCounts(**test_case_counts),
+            recent_explorations=[
+                self._to_exploration_summary_item(row) for row in recent_explorations
+            ],
+            recent_executions=[
+                self._to_execution_history_item(row) for row in recent_executions
+            ],
+        )
 
     def get_or_create_project(self, url: str, *, name: str | None = None) -> Project:
         """Resolve an existing project by normalized origin or create it safely."""

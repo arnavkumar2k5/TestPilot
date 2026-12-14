@@ -15,6 +15,7 @@ export {
 } from "@/lib/api/errors";
 export { apiGet, apiPost, type ApiRequestOptions } from "@/lib/api/client";
 export { getApiRoot, getHealth } from "@/lib/api/health";
+export { getDashboardSummary } from "@/lib/api/dashboard";
 export {
   getProject,
   listProjectExplorations,
