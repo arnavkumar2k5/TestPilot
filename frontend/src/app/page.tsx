@@ -79,6 +79,14 @@ export default function OverviewPage() {
                 Website origins appear automatically once an exploration or test plan
                 is saved to PostgreSQL.
               </p>
+              <div className="mt-4">
+                <Link
+                  href="/projects"
+                  className="inline-flex h-8 items-center justify-center rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 shadow-xs transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                >
+                  Browse Projects
+                </Link>
+              </div>
             </div>
           </CardContent>
         </Card>

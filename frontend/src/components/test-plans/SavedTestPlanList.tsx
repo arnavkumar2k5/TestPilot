@@ -120,7 +120,7 @@ function getStatusVariant(
   }
 }
 
-function SavedTestPlanCard({ plan }: { plan: TestPlanSummaryItem }) {
+export function SavedTestPlanCard({ plan }: { plan: TestPlanSummaryItem }) {
   return (
     <Link
       href={`/test-plans/${encodeURIComponent(plan.id)}`}

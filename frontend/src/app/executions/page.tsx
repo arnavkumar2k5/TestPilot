@@ -1,6 +1,11 @@
 "use client";
 
-import { ExecutionHistoryList } from "@/components/execution-history/ExecutionHistoryList";
+import { Suspense } from "react";
+
+import {
+  ExecutionHistoryList,
+  ExecutionHistoryListLoading,
+} from "@/components/execution-history/ExecutionHistoryList";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Badge } from "@/components/ui/Badge";
 
@@ -16,7 +21,9 @@ export default function ExecutionsPage() {
         description="Review persisted deterministic Playwright execution runs."
         badge={<Badge variant="accent">Persisted Results</Badge>}
       />
-      <ExecutionHistoryList />
+      <Suspense fallback={<ExecutionHistoryListLoading />}>
+        <ExecutionHistoryList />
+      </Suspense>
     </div>
   );
 }
