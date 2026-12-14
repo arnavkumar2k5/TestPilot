@@ -1659,6 +1659,7 @@ class TestPilotBackendPhase2Tests(unittest.TestCase):
         retried = InspectAndGenerateResponse.model_validate(r_retry.json())
         self.assertTrue(retried.success)
         self.assertEqual(retried.exploration_id, initial.exploration_id)
+        self.assertIsNone(retried.test_plan_id)
         self.assertIsNotNone(retried.test_plan)
         self.assertEqual(retried.test_plan.exploration_id, initial.exploration_id)
         self.assertTrue(retried.test_plan.inspection_performed)
@@ -2329,6 +2330,58 @@ class TestPilotBackendPhase2Tests(unittest.TestCase):
         combined_logs = "\n".join(captured_logs.output)
         self.assertIn("response_shape=", combined_logs)
         self.assertNotIn("test-gemini-secret-key", combined_logs)
+
+    def test_url_only_generate_logs_operation_and_makes_no_target_network_calls(self) -> None:
+        mock_genai = _mock_genai_client(payload=_sample_gemini_url_only_plan())
+        with (
+            patch(
+                "app.schemas.test._resolve_hostname_addresses",
+                side_effect=AssertionError("URL-only generation should not resolve target DNS"),
+            ),
+            patch(
+                "app.services.tinyfish.httpx.AsyncClient",
+                side_effect=AssertionError("URL-only generation should not call TinyFish"),
+            ),
+            patch(
+                "app.main.inspect_exploration_dom",
+                side_effect=AssertionError("URL-only generation should not run Playwright DOM inspection"),
+            ),
+            patch("app.services.gemini.genai.Client", return_value=mock_genai),
+            self.assertLogs("app.services.gemini", level="INFO") as captured_logs,
+        ):
+            r_gen = self.client.post(
+                "/api/tests/generate",
+                json={"url": "https://example.com", "scope": "Core smoke navigation"},
+            )
+
+        self.assertEqual(r_gen.status_code, 200, r_gen.text)
+        body = r_gen.json()
+        self.assertNotIn("test_plan_id", body)
+        plan = TestPlan.model_validate(body)
+        self.assertFalse(plan.inspection_performed)
+        self.assertIsNone(plan.exploration_id)
+        self.assertTrue(all(tc.execution_readiness == "proposed_only" for tc in plan.test_cases))
+        combined_logs = "\n".join(captured_logs.output)
+        self.assertIn("operation=url_only_generate", combined_logs)
+
+        # Verify JSON-fallback mode leaves test_plan_id=None on InspectAndGenerateResponse
+        mock_http = _mock_httpx_async_client(
+            response=httpx.Response(200, json=_sample_tinyfish_envelope())
+        )
+        mock_exp_genai = _mock_genai_client(payload=_sample_gemini_exploration_plan())
+        with (
+            patch("app.schemas.test._resolve_hostname_addresses", side_effect=_public_resolve),
+            patch("app.services.tinyfish.httpx.AsyncClient", return_value=mock_http),
+            patch("app.services.gemini.genai.Client", return_value=mock_exp_genai),
+        ):
+            r_combined = self.client.post(
+                "/api/tests/inspect-and-generate",
+                json={"url": "https://example.com", "scope": "Navigation and forms"},
+            )
+        self.assertEqual(r_combined.status_code, 200, r_combined.text)
+        parsed = InspectAndGenerateResponse.model_validate(r_combined.json())
+        self.assertTrue(parsed.success)
+        self.assertIsNone(parsed.test_plan_id)
 
 
 if __name__ == "__main__":

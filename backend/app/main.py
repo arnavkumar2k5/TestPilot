@@ -330,6 +330,7 @@ def create_app() -> FastAPI:
         """Run TinyFish exploration, save the completed exploration, then feed it to Gemini."""
         exploration = await _run_and_persist_exploration(request, app_settings, store, db)
 
+        saved_plan_id: str | None = None
         try:
             test_plan = await generate_test_plan_from_exploration(
                 exploration,
@@ -337,10 +338,11 @@ def create_app() -> FastAPI:
                 settings=app_settings,
             )
             if db is not None:
-                PersistenceRepository(db).save_test_plan(
+                saved_plan_record = PersistenceRepository(db).save_test_plan(
                     test_plan,
                     exploration_id=exploration.exploration_id,
                 )
+                saved_plan_id = str(saved_plan_record.id)
             else:
                 plan_store.save(test_plan, exploration_id=exploration.exploration_id)
         except (
@@ -361,6 +363,7 @@ def create_app() -> FastAPI:
             return InspectAndGenerateResponse(
                 success=False,
                 exploration_id=exploration.exploration_id,
+                test_plan_id=None,
                 exploration=exploration,
                 test_plan=None,
                 error=(
@@ -372,6 +375,7 @@ def create_app() -> FastAPI:
         return InspectAndGenerateResponse(
             success=True,
             exploration_id=exploration.exploration_id,
+            test_plan_id=saved_plan_id,
             exploration=exploration,
             test_plan=test_plan,
             error=None,
@@ -422,6 +426,7 @@ def create_app() -> FastAPI:
         )
 
         effective_scope = request.scope or record.scope
+        saved_plan_id: str | None = None
         try:
             test_plan = await generate_test_plan_from_exploration(
                 record.exploration,
@@ -429,11 +434,12 @@ def create_app() -> FastAPI:
                 settings=app_settings,
             )
             if db is not None:
-                PersistenceRepository(db).save_test_plan(
+                saved_plan_record = PersistenceRepository(db).save_test_plan(
                     test_plan,
                     exploration_id=record.exploration_id,
                     expected_updated_at=existing_db_updated_at,
                 )
+                saved_plan_id = str(saved_plan_record.id)
             else:
                 plan_store.save(
                     test_plan,
@@ -472,6 +478,7 @@ def create_app() -> FastAPI:
         return InspectAndGenerateResponse(
             success=True,
             exploration_id=record.exploration_id,
+            test_plan_id=saved_plan_id,
             exploration=record.exploration,
             test_plan=test_plan,
             error=None,

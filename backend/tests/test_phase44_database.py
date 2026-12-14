@@ -446,6 +446,7 @@ class Phase44DatabasePersistenceTests(unittest.TestCase):
         self.assertEqual(r_partial.status_code, 200, r_partial.text)
         partial_body = r_partial.json()
         self.assertFalse(partial_body["success"])
+        self.assertIsNone(partial_body["test_plan_id"])
         exp_id = partial_body["exploration_id"]
         self.assertIsNotNone(exp_id)
 
@@ -465,7 +466,13 @@ class Phase44DatabasePersistenceTests(unittest.TestCase):
                 json={"exploration_id": exp_id},
             )
         self.assertEqual(r_gen.status_code, 200, r_gen.text)
-        self.assertTrue(r_gen.json()["success"])
+        gen_body = r_gen.json()
+        self.assertTrue(gen_body["success"])
+        self.assertIsNotNone(gen_body["test_plan_id"])
+        r_get_gen_plan = client2.get(f"/api/test-plans/{gen_body['test_plan_id']}")
+        self.assertEqual(r_get_gen_plan.status_code, 200, r_get_gen_plan.text)
+        self.assertEqual(r_get_gen_plan.json()["id"], gen_body["test_plan_id"])
+        self.assertEqual(r_get_gen_plan.json()["exploration_id"], exp_id)
 
         # URL-only /api/tests/generate also persists cleanly in test_plans
         url_only_payload = {
@@ -488,6 +495,7 @@ class Phase44DatabasePersistenceTests(unittest.TestCase):
                 json={"url": "https://example.org", "scope": "smoke"},
             )
         self.assertEqual(r_url_only.status_code, 200, r_url_only.text)
+        self.assertNotIn("test_plan_id", r_url_only.json())
 
         # Restart again and verify projects + plans survived
         client2.close()
@@ -513,7 +521,12 @@ class Phase44DatabasePersistenceTests(unittest.TestCase):
                 json={"url": "https://the-internet.herokuapp.com/", "scope": "navigation"},
             )
         self.assertEqual(r_init.status_code, 200)
-        exp_id = r_init.json()["exploration_id"]
+        init_body = r_init.json()
+        exp_id = init_body["exploration_id"]
+        self.assertIsNotNone(init_body["test_plan_id"])
+        r_plan = client.get(f"/api/test-plans/{init_body['test_plan_id']}")
+        self.assertEqual(r_plan.status_code, 200, r_plan.text)
+        self.assertEqual(r_plan.json()["exploration_id"], exp_id)
 
         # 1. Execute failed assertion + manual-review blocked test -> persists both, captures screenshot path, keeps TC-002 proposed
         cm_fail = _mock_playwright_for_nav_and_failure(fail_nav=True)

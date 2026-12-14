@@ -1320,6 +1320,7 @@ async def generate_test_plan(
         system_instruction=_URL_ONLY_SYSTEM_INSTRUCTION,
         prompt=_build_url_only_prompt(validated_url, cleaned_scope),
         response_schema=_GeneratedTestPlan,
+        operation="url_only_generate",
     )
 
     try:

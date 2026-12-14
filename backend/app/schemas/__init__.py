@@ -69,6 +69,10 @@ class InspectAndGenerateResponse(BaseModel):
         default=None,
         description="Unique persisted identifier of the saved exploration, when exploration succeeded.",
     )
+    test_plan_id: str | None = Field(
+        default=None,
+        description="UUID of the saved database test plan record when database persistence is enabled.",
+    )
     exploration: WebsiteExploration | None = Field(
         default=None,
         description="Factual website structure discovered by TinyFish in read-only mode.",
