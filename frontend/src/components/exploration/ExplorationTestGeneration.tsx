@@ -170,6 +170,7 @@ export interface ExplorationTestGenerationProps {
   existingPlan?: TestPlanSummaryItem | null;
   onExistingPlanRefresh?: () => void;
   onPlanGenerated?: (testPlan: TestPlan) => void;
+  onExecutionRunningChange?: (running: boolean) => void;
 }
 
 export function ExplorationTestGeneration({
@@ -179,6 +180,7 @@ export function ExplorationTestGeneration({
   existingPlan = null,
   onExistingPlanRefresh,
   onPlanGenerated,
+  onExecutionRunningChange,
 }: ExplorationTestGenerationProps) {
   const scopeInputId = useId();
   const scopeHintId = useId();
@@ -207,6 +209,11 @@ export function ExplorationTestGeneration({
   const activeControllerRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef(0);
   const previousExplorationIdRef = useRef(exploration.exploration_id);
+  const onExecutionRunningChangeRef = useRef(onExecutionRunningChange);
+
+  useEffect(() => {
+    onExecutionRunningChangeRef.current = onExecutionRunningChange;
+  }, [onExecutionRunningChange]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -216,6 +223,7 @@ export function ExplorationTestGeneration({
       activeControllerRef.current?.abort();
       activeControllerRef.current = null;
       inFlightRef.current = false;
+      onExecutionRunningChangeRef.current?.(false);
     };
   }, []);
 
@@ -234,7 +242,13 @@ export function ExplorationTestGeneration({
     setScopeError(null);
     setGenerationState("idle");
     setIsExecuting(false);
+    onExecutionRunningChangeRef.current?.(false);
   }, [exploration.exploration_id]);
+
+  function handleExecutionRunningChange(running: boolean): void {
+    setIsExecuting(running);
+    onExecutionRunningChangeRef.current?.(running);
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -658,7 +672,7 @@ export function ExplorationTestGeneration({
         <GeneratedTestPlanSection
           testPlan={testPlan}
           fallbackExplorationId={exploration.exploration_id}
-          onExecutionRunningChange={setIsExecuting}
+          onExecutionRunningChange={handleExecutionRunningChange}
         />
       ) : null}
     </section>

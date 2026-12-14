@@ -2,14 +2,12 @@ import Link from "next/link";
 
 import { ExplorationWorkflow } from "@/components/exploration";
 import {
-  ChecklistIcon,
   CompassIcon,
   FolderIcon,
   PlayActivityIcon,
 } from "@/components/layout/Icons";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Badge } from "@/components/ui/Badge";
-import { Button } from "@/components/ui/Button";
 import {
   Card,
   CardContent,
@@ -37,29 +35,37 @@ export default function OverviewPage() {
               <h2 className="text-sm font-semibold text-slate-900">
                 Verification Pipeline
               </h2>
-              <Badge variant="neutral">Exploration Active</Badge>
+              <Badge variant="success">Active</Badge>
             </div>
             <p className="max-w-2xl text-sm text-slate-600">
-              Submit a target URL above to inspect live DOM elements safely. Grounded
-              test generation and deterministic Playwright execution will connect in
-              upcoming steps.
+              Use Explore &amp; Generate for combined DOM-grounded test plans,
+              Explore Only to inspect saved evidence before generating tests, or
+              URL-Only Quick Plan for fast proposed scenarios. Select eligible
+              deterministic cases after grounded generation to run read-only
+              Playwright checks.
             </p>
           </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled
-              leftIcon={<ChecklistIcon className="h-4 w-4" />}
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <Link
+              href="/test-plans"
+              className="inline-flex h-8 items-center justify-center rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 shadow-xs transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
             >
-              Select Tests to Run
-            </Button>
+              Browse Test Plans
+            </Link>
+            <Link
+              href="/executions"
+              className="inline-flex h-8 items-center justify-center rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 shadow-xs transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+            >
+              View Executions
+            </Link>
           </div>
         </CardContent>
       </Card>
 
-      <section aria-label="Workspace summaries" className="grid gap-5 md:grid-cols-3">
+      <section
+        aria-label="Workspace summaries"
+        className="grid gap-5 md:grid-cols-3"
+      >
         <Card>
           <CardHeader>
             <div>
@@ -73,11 +79,11 @@ export default function OverviewPage() {
           <CardContent>
             <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-4 py-6 text-center">
               <p className="text-sm font-medium text-slate-700">
-                No projects loaded yet
+                Origin workspaces
               </p>
               <p className="mt-1 text-xs leading-5 text-slate-500">
-                Website origins appear automatically once an exploration or test plan
-                is saved to PostgreSQL.
+                Website origins are grouped automatically when explorations or
+                test plans are saved to PostgreSQL.
               </p>
               <div className="mt-4">
                 <Link
@@ -95,7 +101,9 @@ export default function OverviewPage() {
           <CardHeader>
             <div>
               <CardTitle>Explorations</CardTitle>
-              <CardDescription>TinyFish &amp; DOM inspection snapshots</CardDescription>
+              <CardDescription>
+                TinyFish &amp; DOM inspection snapshots
+              </CardDescription>
             </div>
             <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600">
               <CompassIcon className="h-4 w-4" aria-hidden="true" />
@@ -104,11 +112,11 @@ export default function OverviewPage() {
           <CardContent>
             <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-4 py-6 text-center">
               <p className="text-sm font-medium text-slate-700">
-                No explorations loaded yet
+                Saved evidence snapshots
               </p>
               <p className="mt-1 text-xs leading-5 text-slate-500">
-                Inspected pages, verified DOM selectors, and provenance records will
-                be listed here.
+                Review inspected pages, verified DOM selectors, and resume
+                grounded test generation without re-crawling.
               </p>
               <div className="mt-4">
                 <Link
@@ -126,7 +134,9 @@ export default function OverviewPage() {
           <CardHeader>
             <div>
               <CardTitle>Executions</CardTitle>
-              <CardDescription>Deterministic Playwright test runs</CardDescription>
+              <CardDescription>
+                Deterministic Playwright test runs
+              </CardDescription>
             </div>
             <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600">
               <PlayActivityIcon className="h-4 w-4" aria-hidden="true" />
@@ -135,12 +145,20 @@ export default function OverviewPage() {
           <CardContent>
             <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-4 py-6 text-center">
               <p className="text-sm font-medium text-slate-700">
-                No executions loaded yet
+                Execution history &amp; evidence
               </p>
               <p className="mt-1 text-xs leading-5 text-slate-500">
-                Step results, pass/fail outcomes, and failure evidence metadata will
-                appear after running tests.
+                Inspect persisted Playwright runs, step-level assertions,
+                screenshots, and blocked-test repairs.
               </p>
+              <div className="mt-4">
+                <Link
+                  href="/executions"
+                  className="inline-flex h-8 items-center justify-center rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 shadow-xs transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                >
+                  Browse Executions
+                </Link>
+              </div>
             </div>
           </CardContent>
         </Card>
