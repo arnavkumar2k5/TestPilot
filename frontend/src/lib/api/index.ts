@@ -34,4 +34,11 @@ export {
   listTestPlans,
   regenerateBlockedTests,
 } from "@/lib/api/testPlans";
-export { executeTests, getExecution, listExecutions } from "@/lib/api/executions";
+export {
+  attachExecutionEvidenceUrls,
+  buildExecutionEvidenceContentUrl,
+  executeTests,
+  getExecution,
+  isRetrievableScreenshotEvidence,
+  listExecutions,
+} from "@/lib/api/executions";

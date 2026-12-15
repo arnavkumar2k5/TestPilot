@@ -4,6 +4,7 @@ import { type FormEvent, useEffect, useRef, useState } from "react";
 
 import { ExplorationExecutionResults } from "@/components/exploration/ExplorationExecutionResults";
 import { ExplorationTestCaseCard } from "@/components/exploration/ExplorationTestCaseCard";
+import { shouldFetchExecutionEvidenceForScreenshots } from "@/components/exploration/executionEvidence";
 import {
   MAX_SELECTED_TESTS,
   filterEligibleTestIds,
@@ -20,8 +21,9 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/Card";
-import { executeTests, isApiError } from "@/lib/api";
+import { executeTests, getExecution, isApiError } from "@/lib/api";
 import type {
+  EvidenceMetadataItem,
   ExecutionSummary,
   TestExecutionRequest,
   TestPlan,
@@ -49,6 +51,9 @@ interface PlanExecutionState {
   plan: TestPlan;
   status: ExecutionStatusState;
   summary: ExecutionSummary | null;
+  evidence: EvidenceMetadataItem[] | null;
+  evidenceLoading: boolean;
+  evidenceLookupFailed: boolean;
   error: ExecutionError | null;
   persistenceWarning: boolean;
   elapsedSeconds: number;
@@ -59,6 +64,9 @@ function createInitialExecutionState(plan: TestPlan): PlanExecutionState {
     plan,
     status: "idle",
     summary: null,
+    evidence: null,
+    evidenceLoading: false,
+    evidenceLookupFailed: false,
     error: null,
     persistenceWarning: false,
     elapsedSeconds: 0,
@@ -201,6 +209,7 @@ export function GeneratedTestPlanSection({
   const mountedRef = useRef(true);
   const executionInFlightRef = useRef(false);
   const activeExecutionControllerRef = useRef<AbortController | null>(null);
+  const activeEvidenceControllerRef = useRef<AbortController | null>(null);
   const executionRequestIdRef = useRef(0);
   const executionTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const executionStartedAtRef = useRef<number | null>(null);
@@ -218,6 +227,8 @@ export function GeneratedTestPlanSection({
       executionInFlightRef.current = false;
       activeExecutionControllerRef.current?.abort();
       activeExecutionControllerRef.current = null;
+      activeEvidenceControllerRef.current?.abort();
+      activeEvidenceControllerRef.current = null;
       executionStartedAtRef.current = null;
       if (executionTimerRef.current !== null) {
         clearInterval(executionTimerRef.current);
@@ -294,6 +305,8 @@ export function GeneratedTestPlanSection({
     }
 
     controller.abort();
+    activeEvidenceControllerRef.current?.abort();
+    activeEvidenceControllerRef.current = null;
     executionRequestIdRef.current += 1;
     activeExecutionControllerRef.current = null;
     executionInFlightRef.current = false;
@@ -303,6 +316,9 @@ export function GeneratedTestPlanSection({
       plan: testPlan,
       status: "cancelled",
       summary: null,
+      evidence: null,
+      evidenceLoading: false,
+      evidenceLookupFailed: false,
       error: null,
       persistenceWarning: false,
       elapsedSeconds: 0,
@@ -325,6 +341,9 @@ export function GeneratedTestPlanSection({
         plan: testPlan,
         status: "error",
         summary: null,
+        evidence: null,
+        evidenceLoading: false,
+        evidenceLookupFailed: false,
         error: {
           title: executionCapability.title,
           message: executionCapability.description,
@@ -346,6 +365,9 @@ export function GeneratedTestPlanSection({
         plan: testPlan,
         status: "error",
         summary: null,
+        evidence: null,
+        evidenceLoading: false,
+        evidenceLookupFailed: false,
         error: {
           title: "No eligible tests selected",
           message:
@@ -363,6 +385,8 @@ export function GeneratedTestPlanSection({
       test_ids: eligibleSelectedIds,
     };
     const controller = new AbortController();
+    activeEvidenceControllerRef.current?.abort();
+    activeEvidenceControllerRef.current = null;
     const requestId = executionRequestIdRef.current + 1;
     executionRequestIdRef.current = requestId;
     activeExecutionControllerRef.current = controller;
@@ -374,6 +398,9 @@ export function GeneratedTestPlanSection({
       plan: testPlan,
       status: "executing",
       summary: null,
+      evidence: null,
+      evidenceLoading: false,
+      evidenceLookupFailed: false,
       error: null,
       persistenceWarning: false,
       elapsedSeconds: 0,
@@ -403,15 +430,71 @@ export function GeneratedTestPlanSection({
       if (!mountedRef.current || executionRequestIdRef.current !== requestId) {
         return;
       }
+      const needsEvidenceLookup = shouldFetchExecutionEvidenceForScreenshots(
+        summary,
+        { persisted: true },
+      );
       setExecutionState({
         plan: testPlan,
         status: "success",
         summary,
+        evidence: needsEvidenceLookup ? null : [],
+        evidenceLoading: needsEvidenceLookup,
+        evidenceLookupFailed: false,
         error: null,
         persistenceWarning: false,
         elapsedSeconds: 0,
       });
       void onDashboardRefresh?.();
+
+      if (needsEvidenceLookup) {
+        const evidenceController = new AbortController();
+        activeEvidenceControllerRef.current = evidenceController;
+        void getExecution(summary.execution_id, {
+          signal: evidenceController.signal,
+        })
+          .then((detail) => {
+            if (
+              !mountedRef.current ||
+              executionRequestIdRef.current !== requestId
+            ) {
+              return;
+            }
+            setExecutionState((prev) =>
+              prev.plan === testPlan && prev.summary === summary
+                ? {
+                    ...prev,
+                    evidence: detail.evidence,
+                    evidenceLoading: false,
+                    evidenceLookupFailed: false,
+                  }
+                : prev,
+            );
+          })
+          .catch(() => {
+            if (
+              !mountedRef.current ||
+              executionRequestIdRef.current !== requestId
+            ) {
+              return;
+            }
+            setExecutionState((prev) =>
+              prev.plan === testPlan && prev.summary === summary
+                ? {
+                    ...prev,
+                    evidence: null,
+                    evidenceLoading: false,
+                    evidenceLookupFailed: true,
+                  }
+                : prev,
+            );
+          })
+          .finally(() => {
+            if (activeEvidenceControllerRef.current === evidenceController) {
+              activeEvidenceControllerRef.current = null;
+            }
+          });
+      }
     } catch (error: unknown) {
       if (!mountedRef.current || executionRequestIdRef.current !== requestId) {
         return;
@@ -422,6 +505,9 @@ export function GeneratedTestPlanSection({
           plan: testPlan,
           status: "error",
           summary: error.executionSummary,
+          evidence: null,
+          evidenceLoading: false,
+          evidenceLookupFailed: false,
           error: null,
           persistenceWarning: true,
           elapsedSeconds: 0,
@@ -431,6 +517,9 @@ export function GeneratedTestPlanSection({
           plan: testPlan,
           status: isAbortError(error) ? "cancelled" : "error",
           summary: null,
+          evidence: null,
+          evidenceLoading: false,
+          evidenceLookupFailed: false,
           error: formatExecutionError(error),
           persistenceWarning: false,
           elapsedSeconds: 0,
@@ -647,6 +736,9 @@ export function GeneratedTestPlanSection({
           <ExplorationExecutionResults
             summary={currentExecutionState.summary}
             persistenceWarning={currentExecutionState.persistenceWarning}
+            evidence={currentExecutionState.evidence}
+            evidenceLoading={currentExecutionState.evidenceLoading}
+            evidenceLookupFailed={currentExecutionState.evidenceLookupFailed}
           />
         ) : null}
 

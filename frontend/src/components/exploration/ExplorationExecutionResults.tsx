@@ -1,3 +1,7 @@
+"use client";
+
+import { FailureScreenshotPreview } from "@/components/exploration/FailureScreenshotPreview";
+import { resolveTestScreenshotState } from "@/components/exploration/executionEvidence";
 import { Badge, type BadgeVariant } from "@/components/ui/Badge";
 import {
   Card,
@@ -7,6 +11,7 @@ import {
   CardTitle,
 } from "@/components/ui/Card";
 import type {
+  EvidenceMetadataItem,
   ExecutionStatus,
   ExecutionSummary,
   StepStatus,
@@ -223,9 +228,31 @@ function StepResult({ step }: { step: TestStepResult }) {
   );
 }
 
-function TestResult({ result }: { result: TestExecutionResult }) {
+function TestResult({
+  executionId,
+  result,
+  persisted,
+  evidence,
+  evidenceLoading,
+  evidenceLookupFailed,
+}: {
+  executionId: string;
+  result: TestExecutionResult;
+  persisted: boolean;
+  evidence: EvidenceMetadataItem[] | null;
+  evidenceLoading: boolean;
+  evidenceLookupFailed: boolean;
+}) {
   const executedAssertions = result.executed_assertions ?? [];
   const skippedAssertions = result.skipped_or_unsupported_assertions ?? [];
+  const screenshotState = resolveTestScreenshotState({
+    executionId,
+    persisted,
+    result,
+    evidence,
+    evidenceLoading,
+    evidenceLookupFailed,
+  });
 
   return (
     <Card>
@@ -350,19 +377,55 @@ function TestResult({ result }: { result: TestExecutionResult }) {
 
         <div className="rounded-lg border border-slate-200 bg-white px-3.5 py-3">
           <h5 className="text-xs font-semibold text-slate-700">
-            Screenshot metadata
+            Failure screenshot
           </h5>
-          {result.screenshot_error?.trim() ? (
+          {screenshotState.kind === "available" ? (
+            <div className="mt-2.5 space-y-3">
+              {screenshotState.items.map((shot, index) => (
+                <FailureScreenshotPreview
+                  key={shot.evidenceId}
+                  src={shot.url}
+                  alt={shot.alt}
+                  caption={
+                    screenshotState.items.length > 1
+                      ? `Failure screenshot ${index + 1} of ${screenshotState.items.length}`
+                      : `Failure screenshot for ${result.test_id}`
+                  }
+                  fileSizeBytes={shot.fileSizeBytes}
+                />
+              ))}
+            </div>
+          ) : screenshotState.kind === "capture_error" ? (
             <p className="mt-1 text-xs text-rose-700">
-              Screenshot capture error: {result.screenshot_error}
+              Screenshot capture error: {screenshotState.message}
             </p>
-          ) : result.screenshot_path?.trim() ? (
+          ) : screenshotState.kind === "loading" ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mt-1.5 flex items-center gap-2 text-xs text-slate-600"
+            >
+              <span
+                className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-slate-300 border-t-indigo-600"
+                aria-hidden="true"
+              />
+              Loading failure screenshot preview...
+            </div>
+          ) : screenshotState.kind === "unpersisted" ? (
+            <p className="mt-1 text-xs text-amber-800">
+              A failure screenshot was captured during this run, but browser
+              preview is unavailable because execution history could not be
+              saved.
+            </p>
+          ) : screenshotState.kind === "unavailable" ? (
             <p className="mt-1 text-xs text-slate-600">
-              A screenshot was saved. No browser preview is available.
+              {screenshotState.reason === "lookup_failed"
+                ? "A failure screenshot was recorded, but persisted screenshot evidence could not be loaded."
+                : "A failure screenshot was recorded, but no persisted browser preview is available."}
             </p>
           ) : (
             <p className="mt-1 text-xs text-slate-500">
-              No screenshot metadata was returned.
+              No failure screenshot was captured for this test.
             </p>
           )}
         </div>
@@ -374,13 +437,20 @@ function TestResult({ result }: { result: TestExecutionResult }) {
 export interface ExplorationExecutionResultsProps {
   summary: ExecutionSummary;
   persistenceWarning?: boolean;
+  evidence?: EvidenceMetadataItem[] | null;
+  evidenceLoading?: boolean;
+  evidenceLookupFailed?: boolean;
 }
 
 export function ExplorationExecutionResults({
   summary,
   persistenceWarning = false,
+  evidence = null,
+  evidenceLoading = false,
+  evidenceLookupFailed = false,
 }: ExplorationExecutionResultsProps) {
   const results = summary.results ?? [];
+  const persisted = !persistenceWarning;
 
   return (
     <section aria-label="Execution results" className="space-y-4">
@@ -458,7 +528,15 @@ export function ExplorationExecutionResults({
       {results.length > 0 ? (
         <section aria-label="Individual test execution results" className="space-y-3">
           {results.map((result) => (
-            <TestResult key={result.test_id} result={result} />
+            <TestResult
+              key={result.test_id}
+              executionId={summary.execution_id}
+              result={result}
+              persisted={persisted}
+              evidence={evidence}
+              evidenceLoading={evidenceLoading}
+              evidenceLookupFailed={evidenceLookupFailed}
+            />
           ))}
         </section>
       ) : (

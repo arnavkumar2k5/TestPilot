@@ -5,6 +5,12 @@ import { useParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import { ExplorationExecutionResults } from "@/components/exploration/ExplorationExecutionResults";
+import { FailureScreenshotPreview } from "@/components/exploration/FailureScreenshotPreview";
+import {
+  formatEvidenceFileSize,
+  isEvidenceDisplayedInTestResults,
+  resolveEvidenceScreenshotUrl,
+} from "@/components/exploration/executionEvidence";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -95,20 +101,20 @@ function formatDate(value: string): string {
   }).format(date);
 }
 
-function formatFileSize(fileSizeBytes: number | null): string {
-  if (fileSizeBytes === null) {
-    return "Size unavailable";
-  }
-  if (fileSizeBytes < 1024) {
-    return `${fileSizeBytes} bytes`;
-  }
-  if (fileSizeBytes < 1024 * 1024) {
-    return `${(fileSizeBytes / 1024).toFixed(1)} KB`;
-  }
-  return `${(fileSizeBytes / (1024 * 1024)).toFixed(1)} MB`;
-}
+function EvidenceCard({
+  executionId,
+  evidence,
+  alreadyPreviewedInResults,
+}: {
+  executionId: string;
+  evidence: EvidenceMetadataItem;
+  alreadyPreviewedInResults: boolean;
+}) {
+  const screenshotUrl = resolveEvidenceScreenshotUrl(executionId, evidence, {
+    persisted: true,
+  });
+  const isFailureScreenshot = evidence.evidence_type === "failure_screenshot";
 
-function EvidenceCard({ evidence }: { evidence: EvidenceMetadataItem }) {
   return (
     <Card>
       <CardHeader>
@@ -122,7 +128,7 @@ function EvidenceCard({ evidence }: { evidence: EvidenceMetadataItem }) {
           <Badge variant="neutral">{evidence.mime_type}</Badge>
         ) : null}
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
         <dl className="grid gap-3 text-xs sm:grid-cols-2">
           <div>
             <dt className="font-semibold text-slate-600">Test ID</dt>
@@ -139,7 +145,7 @@ function EvidenceCard({ evidence }: { evidence: EvidenceMetadataItem }) {
           <div>
             <dt className="font-semibold text-slate-600">File size</dt>
             <dd className="mt-1 text-slate-800">
-              {formatFileSize(evidence.file_size_bytes)}
+              {formatEvidenceFileSize(evidence.file_size_bytes)}
             </dd>
           </div>
           <div>
@@ -149,6 +155,36 @@ function EvidenceCard({ evidence }: { evidence: EvidenceMetadataItem }) {
             </dd>
           </div>
         </dl>
+
+        {isFailureScreenshot ? (
+          screenshotUrl ? (
+            alreadyPreviewedInResults ? (
+              <p className="text-xs text-slate-600">
+                Screenshot preview is shown in the matching test result card
+                above.
+              </p>
+            ) : (
+              <FailureScreenshotPreview
+                src={screenshotUrl}
+                alt={
+                  evidence.test_id
+                    ? `Failure screenshot for ${evidence.test_id}`
+                    : "Execution failure screenshot"
+                }
+                caption={
+                  evidence.test_id
+                    ? `Failure screenshot for ${evidence.test_id}`
+                    : "Failure screenshot"
+                }
+                fileSizeBytes={evidence.file_size_bytes}
+              />
+            )
+          ) : (
+            <p className="text-xs text-slate-600">
+              Screenshot preview is unavailable for this evidence record.
+            </p>
+          )
+        ) : null}
       </CardContent>
     </Card>
   );
@@ -321,6 +357,7 @@ export default function ExecutionDetailPage() {
         <div className="space-y-5">
           <ExplorationExecutionResults
             summary={detail.summary}
+            evidence={detail.evidence}
             persistenceWarning={false}
           />
 
@@ -333,7 +370,16 @@ export default function ExecutionDetailPage() {
                 Evidence metadata
               </h2>
               {detail.evidence.map((evidence) => (
-                <EvidenceCard key={evidence.id} evidence={evidence} />
+                <EvidenceCard
+                  key={evidence.id}
+                  executionId={detail.execution_id}
+                  evidence={evidence}
+                  alreadyPreviewedInResults={isEvidenceDisplayedInTestResults(
+                    detail.execution_id,
+                    detail.summary,
+                    evidence,
+                  )}
+                />
               ))}
             </section>
           ) : null}

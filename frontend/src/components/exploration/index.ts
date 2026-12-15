@@ -25,6 +25,23 @@ export {
   type ExplorationExecutionResultsProps,
 } from "@/components/exploration/ExplorationExecutionResults";
 export {
+  FailureScreenshotPreview,
+  type FailureScreenshotPreviewProps,
+} from "@/components/exploration/FailureScreenshotPreview";
+export {
+  buildScreenshotAltText,
+  formatEvidenceFileSize,
+  getImageLoadErrorMessage,
+  isEvidenceDisplayedInTestResults,
+  resolveEvidenceScreenshotUrl,
+  resolveImagePreviewLoadState,
+  resolveTestScreenshotState,
+  shouldFetchExecutionEvidenceForScreenshots,
+  type ResolveTestScreenshotInput,
+  type ResolvedScreenshotItem,
+  type TestScreenshotDisplayState,
+} from "@/components/exploration/executionEvidence";
+export {
   DEFAULT_WORKFLOW_MODE,
   MAX_SELECTED_TESTS,
   WORKFLOW_MODE_OPTIONS,

@@ -1236,21 +1236,7 @@ class PersistenceRepository:
             results=results,
         )
         evidence_items = [
-            EvidenceMetadataItem(
-                id=ev.id,
-                project_id=ev.project_id,
-                exploration_record_id=ev.exploration_record_id,
-                execution_record_id=ev.execution_record_id,
-                test_id=ev.test_id,
-                evidence_type=ev.evidence_type,
-                provenance=ev.provenance,
-                page_url=ev.page_url,
-                artifact_path=ev.artifact_path,
-                mime_type=ev.mime_type,
-                file_size_bytes=ev.file_size_bytes,
-                metadata_payload=dict(ev.metadata_payload or {}),
-                created_at=ev.created_at,
-            )
+            self._to_evidence_metadata_item(ev)
             for ev in sorted(row.evidence_items, key=lambda e: e.created_at)
         ]
         history_item = self._to_execution_history_item(row)
@@ -1259,6 +1245,68 @@ class PersistenceRepository:
             summary=summary,
             evidence=evidence_items,
         )
+
+    def _to_evidence_metadata_item(self, ev: EvidenceRecord) -> EvidenceMetadataItem:
+        return EvidenceMetadataItem(
+            id=ev.id,
+            project_id=ev.project_id,
+            exploration_record_id=ev.exploration_record_id,
+            execution_record_id=ev.execution_record_id,
+            test_id=ev.test_id,
+            evidence_type=ev.evidence_type,
+            provenance=ev.provenance,
+            page_url=ev.page_url,
+            artifact_path=ev.artifact_path,
+            mime_type=ev.mime_type,
+            file_size_bytes=ev.file_size_bytes,
+            metadata_payload=dict(ev.metadata_payload or {}),
+            created_at=ev.created_at,
+        )
+
+    def get_execution_evidence(
+        self,
+        execution_identifier: str,
+        evidence_id: uuid.UUID | str,
+    ) -> EvidenceMetadataItem:
+        """Retrieve a single EvidenceRecord scoped strictly to the requested execution."""
+        ev_uuid = (
+            evidence_id
+            if isinstance(evidence_id, uuid.UUID)
+            else _parse_optional_uuid(evidence_id)
+        )
+        if ev_uuid is None:
+            raise PersistenceError(
+                "Invalid evidence_id format; expected UUID.",
+                status_code=422,
+            )
+
+        exec_uuid = _parse_optional_uuid(execution_identifier)
+        exec_row_id: uuid.UUID | None = None
+        if exec_uuid is not None:
+            exec_row_id = self.session.scalar(
+                sa.select(TestExecutionRecord.id).where(TestExecutionRecord.id == exec_uuid)
+            )
+        if exec_row_id is None:
+            cleaned_exec_id = validate_exploration_id(execution_identifier)
+            exec_row_id = self.session.scalar(
+                sa.select(TestExecutionRecord.id).where(
+                    TestExecutionRecord.execution_id == cleaned_exec_id
+                )
+            )
+        if exec_row_id is None:
+            raise RecordNotFoundError(f"Execution '{execution_identifier}' was not found.")
+
+        ev_row = self.session.scalar(
+            sa.select(EvidenceRecord).where(
+                EvidenceRecord.id == ev_uuid,
+                EvidenceRecord.execution_record_id == exec_row_id,
+            )
+        )
+        if ev_row is None:
+            raise RecordNotFoundError(
+                f"Evidence '{ev_uuid}' was not found for execution '{execution_identifier}'."
+            )
+        return self._to_evidence_metadata_item(ev_row)
 
     def get_test_plan_record_by_uuid(self, plan_id: str) -> TestPlanRecord:
         """Strictly resolve a TestPlanRecord by its primary UUID (never by exploration_id)."""

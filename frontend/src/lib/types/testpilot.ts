@@ -433,6 +433,8 @@ export interface EvidenceMetadataItem {
   file_size_bytes: number | null;
   metadata_payload: Record<string, JsonValue>;
   created_at: string;
+  /** Client-derived backend content URL for persisted failure screenshots; never built from artifact_path. */
+  screenshot_content_url?: string | null;
 }
 
 export interface ExecutionHistoryItem {

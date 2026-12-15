@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
+import stat
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -88,6 +92,99 @@ def _configure_logging() -> None:
 
 
 logger = logging.getLogger(__name__)
+
+_MAX_SCREENSHOT_ARTIFACT_BYTES = 25 * 1024 * 1024
+
+
+def _resolve_safe_screenshot_path(
+    artifact_path: str | None,
+    *,
+    artifacts_dir: Path,
+) -> Path | None:
+    """Resolve a stored failure screenshot path strictly within `artifacts_dir` without symlinks."""
+    raw = (artifact_path or "").strip()
+    if not raw or "\x00" in raw:
+        return None
+    if ".." in re.split(r"[\\/]+", raw):
+        return None
+
+    try:
+        base_root = artifacts_dir.resolve(strict=True)
+    except OSError:
+        return None
+    if not base_root.is_dir():
+        return None
+
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        if candidate.drive or candidate.root or raw.startswith(("/", "\\")):
+            return None
+        candidate = base_root / candidate
+
+    if ":" in candidate.name:
+        return None
+
+    rel_parts: tuple[str, ...] | None = None
+    probe_root: Path | None = None
+    for root_candidate in (base_root, artifacts_dir):
+        try:
+            rel = candidate.relative_to(root_candidate)
+            if rel.parts:
+                rel_parts = rel.parts
+                probe_root = root_candidate
+                break
+        except ValueError:
+            continue
+
+    if rel_parts is None or probe_root is None:
+        return None
+
+    # Reject symlinks anywhere below the artifact root to block both external and cross-execution escapes.
+    current = probe_root
+    for part in rel_parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                return None
+        except OSError:
+            return None
+
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+
+    if resolved == base_root or not resolved.is_relative_to(base_root):
+        return None
+    if not resolved.is_file():
+        return None
+    return resolved
+
+
+def _read_safe_screenshot_bytes(
+    artifact_path: str | None,
+    *,
+    artifacts_dir: Path,
+) -> bytes | None:
+    """Validate and read screenshot bytes from disk, returning None on any invalid or missing artifact."""
+    resolved = _resolve_safe_screenshot_path(artifact_path, artifacts_dir=artifacts_dir)
+    if resolved is None:
+        return None
+
+    try:
+        with resolved.open("rb") as fh:
+            file_stat = os.fstat(fh.fileno())
+            if not stat.S_ISREG(file_stat.st_mode):
+                return None
+            if file_stat.st_size > _MAX_SCREENSHOT_ARTIFACT_BYTES:
+                return None
+            content = fh.read(_MAX_SCREENSHOT_ARTIFACT_BYTES + 1)
+    except OSError:
+        return None
+
+    if len(content) > _MAX_SCREENSHOT_ARTIFACT_BYTES:
+        return None
+    return content
 
 
 def get_exploration_store(
@@ -1076,6 +1173,67 @@ def create_app() -> FastAPI:
             return PersistenceRepository(db).get_execution(execution_id)
         except (PersistenceError, ExplorationStoreError) as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    @application.get(
+        "/api/executions/{execution_id}/evidence/{evidence_id}/content",
+        tags=["Test Execution"],
+        summary="Retrieve failure screenshot PNG bytes for an execution evidence record",
+        responses={
+            200: {"content": {"image/png": {}}},
+            404: {"description": "Execution or screenshot artifact not found"},
+            503: {"description": "Database unavailable"},
+        },
+    )
+    async def get_execution_evidence_content(
+        execution_id: str,
+        evidence_id: UUID,
+        app_settings: Settings = Depends(get_settings),
+        db: Session = Depends(get_db),
+    ) -> Response:
+        try:
+            evidence = PersistenceRepository(db).get_execution_evidence(
+                execution_id,
+                evidence_id,
+            )
+        except (PersistenceError, ExplorationStoreError) as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        except SQLAlchemyError as exc:
+            logger.exception("Database error retrieving execution evidence")
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Execution evidence is temporarily unavailable.",
+            ) from exc
+
+        if (
+            evidence.evidence_type != "failure_screenshot"
+            or (evidence.mime_type or "").strip().lower() != "image/png"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Screenshot artifact not found.",
+            )
+
+        content = _read_safe_screenshot_bytes(
+            evidence.artifact_path,
+            artifacts_dir=app_settings.execution_artifacts_dir,
+        )
+        if content is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Screenshot artifact not found.",
+            )
+
+        return Response(
+            content=content,
+            media_type="image/png",
+            headers={
+                "Cache-Control": "private, no-store",
+                "Pragma": "no-cache",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": "inline",
+            },
+        )
 
     return application
 
