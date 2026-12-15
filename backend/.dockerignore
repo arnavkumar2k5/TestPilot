@@ -1,0 +1,27 @@
+# Secrets & environment files (never bake into image)
+.env
+.env.*
+
+# Virtual environments & caches
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local runtime artifacts, tests, docs, and Windows dev launcher
+data/
+tests/
+*.log
+.git/
+.gitignore
+.DS_Store
+Thumbs.db
+README.md
+run.py
+Dockerfile
+.dockerignore
