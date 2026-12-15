@@ -2020,6 +2020,9 @@ def compile_test_case_steps(
             )
         )
 
+    for seq_idx, action_item in enumerate(compiled, start=1):
+        action_item.step_number = seq_idx
+
     return compiled
 
 

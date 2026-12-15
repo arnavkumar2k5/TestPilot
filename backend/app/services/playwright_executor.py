@@ -1099,6 +1099,7 @@ async def _run_playwright_queue(
                         page = await context.new_page()
                         page.set_default_timeout(timeout_ms)
 
+                        init_outcome_failed = False
                         first_is_nav = bool(compiled_steps and compiled_steps[0].action == "navigate")
                         if not first_is_nav and tc.page_url:
                             init_step = _CompiledAction(
@@ -1119,6 +1120,7 @@ async def _run_playwright_queue(
                             if init_outcome.status in {"passed", "failed"}:
                                 has_loaded_page = True
                             if init_outcome.status != "passed":
+                                init_outcome_failed = True
                                 step_results.append(init_outcome)
                                 if init_outcome.error_category == "automation_error" or init_outcome.status == "error":
                                     tc_status = "error"
@@ -1127,16 +1129,17 @@ async def _run_playwright_queue(
                                     tc_status = "failed"
                                     failure_origin = "website_failure"
                                 error_details = init_outcome.error
+                                next_skip_num = init_outcome.step_number + 1
                                 step_results.extend(
                                     TestStepResult(
-                                        step_number=skipped.step_number,
+                                        step_number=next_skip_num + skip_offset,
                                         instruction=skipped.instruction,
                                         action=skipped.action,
                                         target=skipped.target,
                                         status="skipped",
                                         duration_ms=0.0,
                                     )
-                                    for skipped in compiled_steps
+                                    for skip_offset, skipped in enumerate(compiled_steps)
                                 )
 
                         if tc_status == "passed":
@@ -1148,6 +1151,11 @@ async def _run_playwright_queue(
                                     inspected_urls=inspected_urls,
                                     exploration_root_url=exploration_root_url,
                                 )
+                                next_step_num = (
+                                    max((sr.step_number for sr in step_results), default=0) + 1
+                                )
+                                if outcome.step_number < next_step_num:
+                                    outcome = outcome.model_copy(update={"step_number": next_step_num})
                                 step_results.append(outcome)
                                 if step.action in {"navigate", "navigate_link"} and outcome.status in {"passed", "failed"}:
                                     has_loaded_page = True
@@ -1166,16 +1174,19 @@ async def _run_playwright_queue(
                                         tc_status = "failed"
                                         failure_origin = "website_failure"
                                     error_details = outcome.error
+                                    skip_start = outcome.step_number + 1
                                     step_results.extend(
                                         TestStepResult(
-                                            step_number=skipped.step_number,
+                                            step_number=max(skipped.step_number, skip_start + skip_offset),
                                             instruction=skipped.instruction,
                                             action=skipped.action,
                                             target=skipped.target,
                                             status="skipped",
                                             duration_ms=0.0,
                                         )
-                                        for skipped in compiled_steps[compiled_idx + 1:]
+                                        for skip_offset, skipped in enumerate(
+                                            compiled_steps[compiled_idx + 1 :]
+                                        )
                                     )
                                     break
 
@@ -1188,7 +1199,7 @@ async def _run_playwright_queue(
                             missing_desc = "; ".join(unverified_assertions) or "No assertions executed."
                             step_results.append(
                                 TestStepResult(
-                                    step_number=len(step_results) + 1,
+                                    step_number=max((sr.step_number for sr in step_results), default=0) + 1,
                                     instruction=f"Verify expected assertions: {tc.expected_result[:200]}",
                                     action="assert_completeness",
                                     target=tc.page_url,
@@ -1243,7 +1254,8 @@ async def _run_playwright_queue(
                         and (
                             sr.action.startswith("assert_")
                             or (
-                                sr.action == "navigate"
+                                not init_outcome_failed
+                                and sr.action == "navigate"
                                 and compiled_by_num.get(sr.step_number) is not None
                                 and compiled_by_num[sr.step_number].action == "navigate_link"
                             )
