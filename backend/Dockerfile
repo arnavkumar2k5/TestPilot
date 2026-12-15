@@ -11,10 +11,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install Python dependencies first for optimal Docker layer caching,
-# then install Chromium and its required Linux OS dependencies via Playwright.
+# Install system prerequisite for Playwright's Node driver (libatomic.so.1),
+# Python dependencies, and Chromium with its required Linux OS dependencies.
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && pip install --no-cache-dir -r requirements.txt \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 
