@@ -35,11 +35,19 @@ from app.services.step_grounding import (
     build_page_evidence_index as _build_page_evidence_index,
     deduplicate_test_cases as _deduplicate_test_cases,
     extract_meaningful_tokens as _extract_meaningful_tokens,
+    extract_paths_from_text as _extract_paths_from_text,
+    extract_urls_from_text as _extract_urls_from_text,
+    find_page_info as _find_page_info,
     is_grounded_item as _is_grounded_item,
     is_vague_expected_result as _is_vague_expected_result,
     normalized_url_key as _normalized_url_key,
     parse_role_heading_selector as _parse_role_heading_selector,
+    prefer_accessible_heading_selector as _prefer_accessible_heading_selector,
+    prefer_relative_href_selector as _prefer_relative_href_selector,
     repair_test_case_from_explicit_dom as _repair_test_case_from_explicit_dom,
+    sanitize_locator_hint as _sanitize_locator_hint,
+    unwrap_markdown_url_value as _unwrap_markdown_url_value,
+    unwrap_markdown_urls_in_text as _unwrap_markdown_urls_in_text,
     validate_regenerated_intent_preserved as _validate_regenerated_intent_preserved,
 )
 
@@ -75,8 +83,8 @@ _EXPLORATION_SYSTEM_INSTRUCTION = (
     "`medium` for secondary controls/checkboxes/sections, `low` for minor presentation/supplementary accessibility), "
     "`preconditions`, ordered `steps`, specific measurable `expected_result`, `locator_hints`, `execution_readiness`, "
     "`manual_review_required`, `referenced_elements`, `verification_instructions`, and `assumptions`.\n"
-    "2. Only include `locator_hints` (e.g. `h3:has-text('...')`, `a[href='...']`, `input[name='...']`, "
-    "`button[type='submit']`, `input[type='checkbox']`) supported by observed elements; in `referenced_elements`, list exact observed "
+    "2. Only include `locator_hints` (e.g. `h3:has-text('...')`, `a[href='/login']`, `input[name='...']`, "
+    "`button[type='submit']`, `input[type='checkbox']`) supported by observed elements; NEVER wrap URLs or selectors in Markdown `[text](url)` syntax, and prefer relative same-origin `href` paths (e.g. `a[href='/login']` rather than full `https://...` URLs) for internal link selectors. In `referenced_elements`, list exact observed "
     "labels/headings/names/routes (never bare HTML tags like `h1` or `div`). "
     "STRICT HEADING & ELEMENT TAG RULES:\n"
     "   - HEADINGS: Page `<title>`, navbar/site banners, and form labels are NOT headings. ONLY emit a heading tag selector (`h1`..`h6`, e.g. `h3:has-text('Checkboxes')`) when `heading_items` on that page "
@@ -700,21 +708,26 @@ def _build_scoped_evidence_for_test_case(
 
     # Allow destination-page evidence only when this test explicitly navigates to another inspected URL.
     nav_texts = [
-        *[str(h or "") for h in (getattr(item, "locator_hints", None) or [])],
-        *[str(s or "") for s in (getattr(item, "steps", None) or [])],
-        str(getattr(item, "expected_result", "") or ""),
+        *[_sanitize_locator_hint(str(h or "")) for h in (getattr(item, "locator_hints", None) or [])],
+        *[_unwrap_markdown_urls_in_text(str(s or "")) for s in (getattr(item, "steps", None) or [])],
+        _unwrap_markdown_urls_in_text(str(getattr(item, "expected_result", "") or "")),
     ]
     joined = " ".join(nav_texts)
     dest_urls: list[str] = []
 
     for match in _HREF_LINK_RE.finditer(joined):
-        candidate = urljoin(resolved_page_url, match.group(1).strip())
+        candidate = urljoin(resolved_page_url, _unwrap_markdown_url_value(match.group(1).strip()))
         key = _normalized_url_key(candidate)
         if key in inspected_urls:
             dest_urls.append(inspected_urls[key])
 
-    for match in _ROUTE_PATH_HINT_RE.finditer(joined):
-        raw_route = match.group(1).strip().rstrip(".,;:'\")")
+    for found_url in _extract_urls_from_text(joined):
+        key = _normalized_url_key(found_url)
+        if key in inspected_urls:
+            dest_urls.append(inspected_urls[key])
+
+    for raw_route in _extract_paths_from_text(joined):
+        raw_route = raw_route.strip().rstrip(".,;:'\")")
         if not raw_route or raw_route == "/":
             continue
         candidate = urljoin(resolved_page_url, raw_route)
@@ -777,7 +790,7 @@ def _ground_exploration_test_case(
     # 1. Verify page_url is an actually inspected page URL (not hallucinated or unvisited).
     resolved_page_url: str | None = exploration.url
     if item.page_url:
-        raw_page_url = item.page_url.strip()
+        raw_page_url = _unwrap_markdown_url_value(item.page_url.strip())
         if not urlsplit(raw_page_url).scheme:
             raw_page_url = urljoin(exploration.url, raw_page_url)
         matched_url = inspected_urls.get(_normalized_url_key(raw_page_url))
@@ -803,7 +816,10 @@ def _ground_exploration_test_case(
     # 2. Filter locator_hints to those supported by page-scoped exploration evidence.
     grounded_locators: list[str] = []
     dropped_locators: list[str] = []
-    for hint in item.locator_hints:
+    scoped_page_info = _find_page_info(exploration, resolved_page_url)
+    scoped_heading_items = list(scoped_page_info.heading_items) if scoped_page_info else []
+    for raw_hint in item.locator_hints:
+        hint = _sanitize_locator_hint(raw_hint)
         is_role_sel, _, is_role_valid, role_err = _parse_role_heading_selector(hint)
         if is_role_sel and not is_role_valid:
             dropped_locators.append(hint)
@@ -815,7 +831,18 @@ def _ground_exploration_test_case(
             exact_lower=scoped_exact_lower,
             evidence_tokens=scoped_evidence_tokens,
         ):
-            grounded_locators.append(hint)
+            normalized_hint = _prefer_relative_href_selector(
+                hint,
+                base_url=resolved_page_url or exploration.url,
+                inspected_urls=inspected_urls,
+                exploration=exploration,
+            )
+            normalized_hint = _prefer_accessible_heading_selector(
+                normalized_hint,
+                heading_items=scoped_heading_items,
+            )
+            if normalized_hint not in grounded_locators:
+                grounded_locators.append(normalized_hint)
         else:
             dropped_locators.append(hint)
 
@@ -853,8 +880,12 @@ def _ground_exploration_test_case(
     elif not grounded_refs and grounded_locators:
         grounded_refs = list(grounded_locators)
 
-    normalized_steps = [step.strip() for step in item.steps if step and step.strip()][:15]
-    raw_expected = " ".join(str(item.expected_result or "").split()).strip()
+    normalized_steps = [
+        _unwrap_markdown_urls_in_text(step.strip())
+        for step in item.steps
+        if step and step.strip()
+    ][:15]
+    raw_expected = _unwrap_markdown_urls_in_text(" ".join(str(item.expected_result or "").split()).strip())
     raw_title = " ".join(str(item.title or "").split()).strip()
     vague_or_missing_expected = _is_vague_expected_result(raw_expected)
     if vague_or_missing_expected:

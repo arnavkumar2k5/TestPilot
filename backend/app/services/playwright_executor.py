@@ -37,6 +37,7 @@ from app.services.exploration_store import validate_exploration_id
 from app.services.step_grounding import (
     CompiledAction as _CompiledAction,
     build_evidence_index as _build_evidence_index,
+    build_same_origin_href_variants as _build_same_origin_href_variants,
     compile_test_case_steps as _compile_test_case_steps,
     extract_required_assertions as _extract_required_assertions,
     find_missing_or_unverified_assertions as _find_missing_or_unverified_assertions,
@@ -181,6 +182,19 @@ async def _run_single_compiled_step(
             selector = step.target or ""
             locator = page.locator(selector)
             count = await locator.count()
+            if count == 0:
+                for alt_selector in _build_same_origin_href_variants(
+                    selector,
+                    current_page_url=page.url,
+                    expected_url=step.expected_url,
+                ):
+                    alt_locator = page.locator(alt_selector)
+                    alt_count = await alt_locator.count()
+                    if alt_count > 0:
+                        selector = alt_selector
+                        locator = alt_locator
+                        count = alt_count
+                        break
             elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
             if count == 0:
                 return TestStepResult(
@@ -306,6 +320,34 @@ async def _run_single_compiled_step(
                 status="passed",
                 expected=expected_url,
                 actual=actual_url,
+                duration_ms=elapsed_ms,
+            )
+
+        if step.action == "assert_page_title":
+            expected_title = step.expected_text or ""
+            actual_title = await page.title()
+            elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+            if actual_title != expected_title:
+                return TestStepResult(
+                    step_number=step.step_number,
+                    instruction=step.instruction,
+                    action="assert_page_title",
+                    target="document.title",
+                    status="failed",
+                    expected=expected_title,
+                    actual=actual_title,
+                    duration_ms=elapsed_ms,
+                    error=f"Expected page title '{expected_title}', got '{actual_title}'.",
+                    error_category="website_failure",
+                )
+            return TestStepResult(
+                step_number=step.step_number,
+                instruction=step.instruction,
+                action="assert_page_title",
+                target="document.title",
+                status="passed",
+                expected=expected_title,
+                actual=actual_title,
                 duration_ms=elapsed_ms,
             )
 

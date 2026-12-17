@@ -22,6 +22,7 @@ from app.schemas.exploration import (
     WebsiteExploration,
 )
 from app.schemas.test import validate_public_http_url, verify_public_dns_resolution
+from app.services.step_grounding import unwrap_markdown_url_value
 
 logger = logging.getLogger(__name__)
 
@@ -547,8 +548,10 @@ def _normalize_single_link(
         return None
 
     text = _clean_text(raw_item.get("text"))
-    raw_url = _clean_text(raw_item.get("url") or raw_item.get("href"))
-    candidate_page_url = _clean_text(raw_item.get("page_url"))
+    raw_url_val = _clean_text(raw_item.get("url") or raw_item.get("href"))
+    raw_url = unwrap_markdown_url_value(raw_url_val) if raw_url_val else None
+    raw_page_val = _clean_text(raw_item.get("page_url"))
+    candidate_page_url = unwrap_markdown_url_value(raw_page_val) if raw_page_val else None
 
     source_base = force_source_page_url or default_page_url or base_url
     resolved_url = raw_url
@@ -782,7 +785,10 @@ def _partition_buttons_and_anchors(
                     )
             elif isinstance(raw_item, dict):
                 text = _clean_text(raw_item.get("text"))
-                raw_url = _clean_text(raw_item.get("url") or raw_item.get("href"))
+                raw_url_val = _clean_text(raw_item.get("url") or raw_item.get("href"))
+                raw_url = unwrap_markdown_url_value(raw_url_val) if raw_url_val else None
+                raw_item_page = _clean_text(raw_item.get("page_url"))
+                clean_item_page = unwrap_markdown_url_value(raw_item_page) if raw_item_page else None
                 if text or raw_url:
                     anchors.append(
                         (
@@ -790,7 +796,7 @@ def _partition_buttons_and_anchors(
                                 "text": text,
                                 "url": raw_url,
                                 "link_type": raw_item.get("link_type") or "other",
-                                "page_url": _clean_text(raw_item.get("page_url")) or page_url,
+                                "page_url": clean_item_page or page_url,
                             },
                             page_url,
                         )
@@ -1138,7 +1144,8 @@ def _normalize_pages(
         for raw_page in raw_pages:
             if not isinstance(raw_page, dict):
                 continue
-            raw_page_url = _clean_text(raw_page.get("url"))
+            raw_page_url_val = _clean_text(raw_page.get("url"))
+            raw_page_url = unwrap_markdown_url_value(raw_page_url_val) if raw_page_url_val else None
             if not raw_page_url:
                 continue
             resolved_page_url = (

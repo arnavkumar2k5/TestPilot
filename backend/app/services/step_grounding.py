@@ -100,8 +100,173 @@ _DESTRUCTIVE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[^\s'\"<>\[\]]+", re.IGNORECASE)
 _PATH_RE = re.compile(r"(?:^|\s)(/[A-Za-z0-9_./-]*)(?=$|[\s.,;:!?)'\"])")
+_MARKDOWN_LINK_EXACT_RE = re.compile(
+    r"^\[([^\[\]]*)\]\(\s*((?:https?://|/)[^\s()<>'\"]+)\s*\)$",
+    re.IGNORECASE,
+)
+_MARKDOWN_LINK_INLINE_RE = re.compile(
+    r"\[([^\[\]]*)\]\(\s*((?:https?://|/)[^\s()<>'\"]+)\s*\)",
+    re.IGNORECASE,
+)
+_HREF_ATTR_RAW_RE = re.compile(
+    r"""(\[href\s*=\s*)(['"])([^'"]+)(\2\])""",
+    re.IGNORECASE,
+)
+
+
+def _trim_extracted_url(raw_url: str) -> str:
+    cleaned = raw_url.strip().rstrip(".,;:!?")
+    while cleaned.endswith(")") and cleaned.count(")") > cleaned.count("("):
+        cleaned = cleaned[:-1].rstrip(".,;:!?")
+    return cleaned
+
+
+def unwrap_markdown_url_value(raw: str) -> str:
+    """Unwrap `[label](url)` Markdown link wrappers for http(s)/root-relative URLs."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return cleaned
+    match = _MARKDOWN_LINK_EXACT_RE.match(cleaned)
+    if match:
+        return _trim_extracted_url(match.group(2))
+    return cleaned
+
+
+def unwrap_markdown_urls_in_text(text: str) -> str:
+    """Replace inline Markdown links cleanly without allowing `[good](evil)` URL spoofing."""
+    def _replace_md(match: re.Match[str]) -> str:
+        label = " ".join(match.group(1).split()).strip()
+        target = _trim_extracted_url(match.group(2))
+        if not label or label.lower() == target.lower() or _URL_RE.match(label) or label.startswith("/"):
+            return target
+        return f"{label} ({target})"
+
+    return _MARKDOWN_LINK_INLINE_RE.sub(_replace_md, text)
+
+
+def sanitize_locator_hint(selector: str) -> str:
+    """Unwrap Markdown-formatted URLs inside `[href='...']` CSS selectors."""
+    cleaned = selector.strip()
+    if not cleaned:
+        return cleaned
+
+    def _replace_href(match: re.Match[str]) -> str:
+        prefix, quote, val, suffix = match.groups()
+        unwrapped = unwrap_markdown_url_value(val)
+        return f"{prefix}{quote}{unwrapped}{suffix}"
+
+    return _HREF_ATTR_RAW_RE.sub(_replace_href, cleaned)
+
+
+def extract_urls_from_text(text: str) -> list[str]:
+    """Extract URLs safely from prose, handling Markdown `[label](url)` without `](` corruption."""
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: str) -> None:
+        trimmed = _trim_extracted_url(candidate)
+        if trimmed and trimmed not in seen:
+            seen.add(trimmed)
+            urls.append(trimmed)
+
+    for md_match in _MARKDOWN_LINK_INLINE_RE.finditer(text):
+        md_target = _trim_extracted_url(md_match.group(2))
+        if md_target.lower().startswith(("http://", "https://")):
+            _add(md_target)
+
+    # Replace `[label](target)` with `target` so spoofed display URLs cannot mask a cross-origin target.
+    normalized = _MARKDOWN_LINK_INLINE_RE.sub(lambda m: f" {m.group(2)} ", text)
+    for match in _URL_RE.findall(normalized):
+        _add(match)
+    return urls
+
+
+def extract_paths_from_text(text: str) -> list[str]:
+    """Extract root-relative `/path` tokens cleanly after unwrapping Markdown links."""
+    normalized = _MARKDOWN_LINK_INLINE_RE.sub(lambda m: f" {m.group(2)} ", text)
+    return [match.strip() for match in _PATH_RE.findall(normalized) if match.strip()]
+
+
+def prefer_relative_href_selector(
+    selector: str,
+    *,
+    base_url: str,
+    inspected_urls: dict[str, str],
+    exploration: WebsiteExploration,
+) -> str:
+    """Prefer grounded relative `a[href='/path']` selectors over absolute same-origin URLs."""
+    cleaned = sanitize_locator_hint(selector)
+    href_match = _HREF_ATTR_RAW_RE.search(cleaned)
+    if not href_match:
+        return cleaned
+
+    prefix, quote, raw_val, suffix = href_match.groups()
+    href_val = raw_val.strip()
+    parsed = urlsplit(href_val)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return cleaned
+    if not same_origin(href_val, base_url) or not same_origin(href_val, exploration.url):
+        return cleaned
+
+    dest_key = normalized_url_key(href_val)
+    if dest_key not in inspected_urls:
+        return cleaned
+
+    page_info = find_page_info(exploration, base_url)
+    source_links = _source_page_links(exploration, source_page_url=base_url, page_info=page_info)
+    has_grounded_link = any(
+        lnk.link_type != "external"
+        and lnk.url
+        and lnk.href_evidence not in {"unknown", "inferred"}
+        and normalized_url_key(urljoin(base_url, lnk.url)) == dest_key
+        for lnk in source_links
+    )
+    if not has_grounded_link:
+        return cleaned
+
+    rel_href = f"{parsed.path or '/'}{f'?{parsed.query}' if parsed.query else ''}{f'#{parsed.fragment}' if parsed.fragment else ''}"
+    return _HREF_ATTR_RAW_RE.sub(f"{prefix}{quote}{rel_href}{suffix}", cleaned, count=1)
+
+
+def build_same_origin_href_variants(
+    selector: str,
+    *,
+    current_page_url: str,
+    expected_url: str | None,
+) -> list[str]:
+    """Return bounded same-origin relative/absolute `href` selector equivalents for `navigate_link`."""
+    if not expected_url:
+        return []
+    cleaned = sanitize_locator_hint(selector)
+    href_match = _HREF_ATTR_RAW_RE.search(cleaned)
+    if not href_match:
+        return []
+
+    prefix, quote, raw_val, suffix = href_match.groups()
+    href_val = raw_val.strip()
+    resolved = urljoin(current_page_url, href_val)
+    if not same_origin(resolved, current_page_url):
+        return []
+    if normalized_url_key(resolved) != normalized_url_key(expected_url):
+        return []
+
+    parsed = urlsplit(resolved)
+    rel_href = f"{parsed.path or '/'}{f'?{parsed.query}' if parsed.query else ''}{f'#{parsed.fragment}' if parsed.fragment else ''}"
+    candidates = [rel_href, resolved]
+    variants: list[str] = []
+    for candidate_href in candidates:
+        if candidate_href == href_val or "'" in candidate_href or '"' in candidate_href:
+            continue
+        rewritten = _HREF_ATTR_RAW_RE.sub(
+            f"{prefix}{quote}{candidate_href}{suffix}",
+            cleaned,
+            count=1,
+        )
+        if rewritten != selector and rewritten not in variants:
+            variants.append(rewritten)
+    return variants
 _QUOTED_TEXT_RE = re.compile(r"""['"]([^'"]{2,120})['"]""")
 _SELECTOR_PREFIX_RE = re.compile(
     r"^(?:#|\.|\[|role=heading\b|[a-z]+\[|[a-z]+#|[a-z]+\.|[a-z]+:has-text\(|h[1-6]\b|input\b|button\b|a\b|select\b|textarea\b|form\b)",
@@ -110,8 +275,9 @@ _SELECTOR_PREFIX_RE = re.compile(
 _CHECKBOX_ORDINAL_RE = re.compile(r"\bcheckbox\s*#?\s*(\d+)\b", re.IGNORECASE)
 
 _NAV_VERBS_RE = re.compile(r"\b(?:open|navigate|go\s+to|visit|load|follow)\b", re.IGNORECASE)
-_CLICK_LINK_RE = re.compile(r"\b(?:click|follow|activate)\b.{0,45}\blink\b", re.IGNORECASE)
+_CLICK_LINK_RE = re.compile(r"\b(?:click|follow|activate)\b.{0,120}\blink\b", re.IGNORECASE)
 _URL_ASSERT_RE = re.compile(r"\b(?:url|address|path|redirect|redirects)\b", re.IGNORECASE)
+_PAGE_TITLE_RE = re.compile(r"\b(?:page|document)\s+title\b", re.IGNORECASE)
 _HEADING_HIERARCHY_RE = re.compile(r"\b(?:hierarchy|followed\s+by|heading\s+order|skip[\s-]?to[\s-]?content|landmark|wcag|tab\s+order)\b", re.IGNORECASE)
 _HEADING_RE = re.compile(r"\b(?:heading|headings|subheading|subheadings|h1|h2|h3|header|banner)\b", re.IGNORECASE)
 _CHECKBOX_RE = re.compile(r"\b(?:checkbox|checkboxes|checked|unchecked)\b", re.IGNORECASE)
@@ -249,6 +415,34 @@ def extract_heading_selector_tag(selector: str) -> str | None:
     return match.group(1).lower() if match else None
 
 
+def prefer_accessible_heading_selector(
+    selector: str,
+    *,
+    heading_items: list[HeadingInfo],
+) -> str:
+    """Use an exact accessible role locator when explicit evidence uniquely identifies a heading."""
+    requested_tag = extract_heading_selector_tag(selector)
+    has_text_match = _HAS_TEXT_RE.search(selector or "")
+    if not requested_tag or not has_text_match:
+        return selector
+
+    requested_text = " ".join(has_text_match.group(1).split()).strip()
+    matches = [
+        heading
+        for heading in heading_items
+        if heading.tag == requested_tag
+        and heading.tag_evidence == "explicit_dom"
+        and heading.text.strip() == requested_text
+        and heading.accessible_name_evidence == "explicit_dom"
+        and heading.accessible_name
+        and heading.accessible_name.strip() == requested_text
+    ]
+    if len(matches) != 1 or any(char in requested_text for char in ("'", '"')):
+        return selector
+
+    return f"role=heading[name='{requested_text}']"
+
+
 def validate_heading_selector_evidence(
     selector: str,
     *,
@@ -318,7 +512,12 @@ def validate_heading_selector_evidence(
                 f"Case-sensitive selector '{selector}' does not exactly match observed accessible name '{target_h.accessible_name}' on '{current_page_url}'.",
                 "unverified_expectation",
             )
-        return None, target_h.accessible_name, None, None
+        verified_tag = (
+            target_h.tag
+            if target_h.tag and target_h.tag_evidence == "explicit_dom"
+            else None
+        )
+        return verified_tag, target_h.accessible_name, None, None
 
     requested_tag = extract_heading_selector_tag(selector)
     has_text_match = _HAS_TEXT_RE.search(selector or "")
@@ -920,7 +1119,7 @@ def is_grounded_item(
     exact_lower: set[str],
     evidence_tokens: set[str],
 ) -> bool:
-    cleaned = " ".join(candidate.split()).lower()
+    cleaned = " ".join(sanitize_locator_hint(candidate).split()).lower()
     if not cleaned:
         return False
     if cleaned in exact_lower:
@@ -1117,7 +1316,7 @@ def extract_grounded_selectors(
 ) -> list[str]:
     valid: list[str] = []
     for hint in locator_hints:
-        cleaned = hint.strip()
+        cleaned = sanitize_locator_hint(hint)
         if not cleaned or not _SELECTOR_PREFIX_RE.match(cleaned):
             continue
         if is_grounded_item(cleaned, exact_lower=exact_lower, evidence_tokens=evidence_tokens):
@@ -1134,8 +1333,7 @@ def _resolve_inspected_url_from_step(
     exploration_root_url: str,
 ) -> tuple[str | None, str | None, StepErrorCategory | None]:
     """Resolve an inspected same-origin URL from explicit URL, path, or grounded source link text."""
-    for match in _URL_RE.findall(instruction):
-        cleaned = match.rstrip(".,;:!?)")
+    for cleaned in extract_urls_from_text(instruction):
         if not same_origin(cleaned, exploration_root_url):
             return None, f"Blocked cross-origin URL '{cleaned}'.", "safety_blocked"
         key = normalized_url_key(cleaned)
@@ -1143,7 +1341,7 @@ def _resolve_inspected_url_from_step(
             return inspected_urls[key], None, None
         return None, f"Target URL '{cleaned}' was not among inspected pages.", "ambiguous_element"
 
-    for match in _PATH_RE.findall(instruction):
+    for match in extract_paths_from_text(instruction):
         resolved = urljoin(base_url, match.strip())
         key = normalized_url_key(resolved)
         if key in inspected_urls:
@@ -1187,6 +1385,7 @@ def _resolve_grounded_link_navigation(
     if err_msg:
         return None, err_msg, err_cat
 
+    selector = sanitize_locator_hint(selector)
     href_match = _HREF_ATTR_RE.search(selector)
     if href_match:
         href_val = href_match.group(1).strip()
@@ -1393,7 +1592,8 @@ def compile_test_case_steps(
     resolved_page_url: str | None = None,
 ) -> list[CompiledAction]:
     """Deterministically compile test steps into typed read-only Playwright actions."""
-    current_page_url = resolved_page_url or getattr(test_case, "page_url", None) or exploration.url
+    raw_start_url = resolved_page_url or getattr(test_case, "page_url", None) or exploration.url
+    current_page_url = unwrap_markdown_url_value(str(raw_start_url))
     expected_result_text = str(getattr(test_case, "expected_result", "") or "").strip()
     expected_result_lower = expected_result_text.lower()
     grounded_selectors = extract_grounded_selectors(
@@ -1473,6 +1673,50 @@ def compile_test_case_steps(
             )
             if not _HEADING_RE.search(lower):
                 continue
+
+        if _PAGE_TITLE_RE.search(lower):
+            observed_title = page_info.title.strip() if page_info and page_info.title else ""
+            quoted_titles = [
+                " ".join(title.split()).strip()
+                for title in _QUOTED_TEXT_RE.findall(instruction)
+            ]
+            if not observed_title:
+                compiled.append(
+                    CompiledAction(
+                        step_number=idx,
+                        instruction=instruction,
+                        action="blocked_ambiguous",
+                        target="document.title",
+                        block_reason="Page title is missing from inspected page evidence.",
+                        error_category="missing_evidence",
+                    )
+                )
+                continue
+            if quoted_titles and observed_title not in quoted_titles:
+                compiled.append(
+                    CompiledAction(
+                        step_number=idx,
+                        instruction=instruction,
+                        action="blocked_ambiguous",
+                        target="document.title",
+                        block_reason=(
+                            "Requested page title does not exactly match the inspected page title."
+                        ),
+                        error_category="unverified_expectation",
+                    )
+                )
+                continue
+            compiled.append(
+                CompiledAction(
+                    step_number=idx,
+                    instruction=instruction,
+                    action="assert_page_title",
+                    target="document.title",
+                    expected=f"Page title is exactly '{observed_title}'",
+                    expected_text=observed_title,
+                )
+            )
+            continue
 
         # 2. Navigation (explicit URL goto or grounded internal link click)
         if _NAV_VERBS_RE.search(lower) or _CLICK_LINK_RE.search(lower):
@@ -1580,6 +1824,13 @@ def compile_test_case_steps(
                 kind="heading",
                 fallback_terms=all_headings,
             )
+            heading_selectors = [
+                prefer_accessible_heading_selector(
+                    selector,
+                    heading_items=list(page_info.heading_items) if page_info else [],
+                )
+                for selector in heading_selectors
+            ]
             if not heading_selectors:
                 compiled.append(
                     CompiledAction(
@@ -2063,7 +2314,11 @@ def extract_required_assertions(
 
     # 2. Expected destination URL assertion
     expected_dest_url: str | None = None
-    if _EXPECTED_URL_NAV_RE.search(exp_lower) or _URL_RE.search(expected_result) or _PATH_RE.search(expected_result):
+    if (
+        _EXPECTED_URL_NAV_RE.search(exp_lower)
+        or extract_urls_from_text(expected_result)
+        or extract_paths_from_text(expected_result)
+    ):
         resolved_dest, _, _ = _resolve_inspected_url_from_step(
             expected_result,
             base_url=dest_url,
@@ -2088,7 +2343,10 @@ def extract_required_assertions(
 
     # Mask URLs and route paths before scanning prose for UI element nouns
     # (so '/checkboxes' or '/login' in expected_result is treated as a URL, not a checkbox/form control).
-    exp_prose_lower = _PATH_RE.sub(" ", _URL_RE.sub(" ", expected_result)).strip().lower()
+    exp_prose_lower = _PATH_RE.sub(
+        " ",
+        _URL_RE.sub(" ", unwrap_markdown_urls_in_text(expected_result)),
+    ).strip().lower()
 
     # 3. Expected heading visibility
     matched_heading_terms: list[str] = []
@@ -2426,6 +2684,7 @@ _ASSERTION_ACTIONS = frozenset(
     {
         "navigate_link",
         "assert_url",
+        "assert_page_title",
         "assert_heading_visible",
         "assert_input_visible",
         "assert_button_visible",
@@ -2475,6 +2734,10 @@ def build_test_case_semantic_key(
             if normalized_url_key(st.expected_url or st.target or "") == page_key:
                 continue
             action_sigs.append(("navigate", normalized_url_key(st.expected_url or st.target or "")))
+        elif st.action == "assert_page_title":
+            action_sigs.append(
+                ("assert_page_title", _normalize_target_token(st.expected_text or ""))
+            )
         elif st.action in {"blocked_safety", "blocked_ambiguous"}:
             action_sigs.append((st.action, st.error_category or "", _normalize_target_token(st.target or "")))
         else:
@@ -3267,6 +3530,10 @@ def _canonical_compiled_action_sequence(
         elif action == "assert_url":
             destination = normalized_url_key(step.expected_url or step.target or "")
             canonical.append(("assert_url", destination))
+        elif action == "assert_page_title":
+            canonical.append(
+                ("assert_page_title", _normalize_target_token(step.expected_text or ""))
+            )
         elif action == "assert_heading_visible":
             heading_targets = targets
             heading_texts = list(step.expected_texts or ())
@@ -3595,10 +3862,10 @@ def _blocked_step_matches_required_assertion(
         return bool(_CLICK_LINK_RE.search(instruction))
     if required.kind == "url":
         if not required.expected_url:
-            return bool(_URL_RE.search(instruction) or _PATH_RE.search(instruction))
+            return bool(extract_urls_from_text(instruction) or extract_paths_from_text(instruction))
         return any(
             normalized_url_key(found_url) == normalized_url_key(required.expected_url)
-            for found_url in _URL_RE.findall(instruction)
+            for found_url in extract_urls_from_text(instruction)
         )
 
     if required.kind == "heading" and not _HEADING_RE.search(instruction):
@@ -4107,9 +4374,11 @@ def repair_test_case_from_explicit_dom(
         return f"'{safe}'"
 
     for raw_hint in test_case.locator_hints:
-        cleaned = raw_hint.strip()
+        cleaned = sanitize_locator_hint(raw_hint)
         if not cleaned:
             continue
+        if cleaned != raw_hint.strip():
+            changed = True
 
         # Check heading selectors
         req_tag = extract_heading_selector_tag(cleaned)
@@ -4174,7 +4443,15 @@ def repair_test_case_from_explicit_dom(
                 candidate_locators.append(repaired_btn)
                 continue
 
-        candidate_locators.append(cleaned)
+        preferred_hint = prefer_relative_href_selector(
+            cleaned,
+            base_url=test_case.page_url,
+            inspected_urls=inspected_urls,
+            exploration=exploration,
+        )
+        if preferred_hint != cleaned:
+            changed = True
+        candidate_locators.append(preferred_hint)
 
     if not candidate_locators and not constraints.explicit_heading_tags:
         joined_heading_prose = " ".join(

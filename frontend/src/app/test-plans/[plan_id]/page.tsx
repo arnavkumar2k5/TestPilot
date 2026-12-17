@@ -366,6 +366,7 @@ export default function SavedTestPlanDetailPage() {
           metadataRefreshError={metadataRefreshError}
           onRetryMetadataRefresh={() => refreshSavedDetail(detail, null)}
           onRegenerationSuccess={handleRegenerationSuccess}
+          onExecutionCompleted={() => refreshSavedDetail(detail, null)}
         />
       ) : null}
     </div>

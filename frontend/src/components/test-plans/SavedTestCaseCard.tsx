@@ -1,3 +1,5 @@
+import { useId } from "react";
+
 import { Badge, type BadgeVariant, Card, CardContent, CardHeader } from "@/components/ui";
 import type { TestCase } from "@/lib/types/testpilot";
 
@@ -86,7 +88,25 @@ function DetailField({
   );
 }
 
-export function SavedTestCaseCard({ testCase }: { testCase: TestCase }) {
+interface SavedTestCaseCardProps {
+  testCase: TestCase;
+  selected?: boolean;
+  selectionDisabled?: boolean;
+  onSelectionChange?: (testId: string, selected: boolean) => void;
+}
+
+export function SavedTestCaseCard({
+  testCase,
+  selected = false,
+  selectionDisabled = false,
+  onSelectionChange,
+}: SavedTestCaseCardProps) {
+  const selectionId = useId();
+  const isExecutionCandidate =
+    testCase.execution_readiness === "deterministic_executable" &&
+    testCase.manual_review_required === false &&
+    testCase.verification_status !== "blocked";
+
   return (
     <Card>
       <CardHeader className="flex-col gap-3 sm:flex-row">
@@ -98,11 +118,46 @@ export function SavedTestCaseCard({ testCase }: { testCase: TestCase }) {
             {testCase.title}
           </h3>
         </div>
-        <div className="flex shrink-0 flex-wrap gap-2">
-          <Badge variant="accent">{formatLabel(testCase.category)}</Badge>
-          <Badge variant={getPriorityVariant(testCase.priority)}>
-            {formatLabel(testCase.priority)}
-          </Badge>
+        <div className="flex shrink-0 flex-col gap-2 sm:items-end">
+          <div className="flex flex-wrap gap-2">
+            <Badge variant="accent">{formatLabel(testCase.category)}</Badge>
+            <Badge variant={getPriorityVariant(testCase.priority)}>
+              {formatLabel(testCase.priority)}
+            </Badge>
+          </div>
+          {onSelectionChange ? (
+            <label
+              htmlFor={selectionId}
+              className={`flex items-center gap-2 text-xs font-medium ${
+                !isExecutionCandidate || selectionDisabled
+                  ? "cursor-not-allowed text-slate-400"
+                  : "cursor-pointer text-slate-700"
+              }`}
+            >
+              <input
+                id={selectionId}
+                type="checkbox"
+                checked={selected}
+                disabled={!isExecutionCandidate || selectionDisabled}
+                onChange={(event) =>
+                  onSelectionChange(testCase.test_id, event.target.checked)
+                }
+                aria-label={
+                  isExecutionCandidate
+                    ? `${selected ? "Deselect" : "Select"} ${testCase.test_id} for execution`
+                    : `${testCase.test_id} is not selectable for execution`
+                }
+                className="h-4 w-4 rounded border-slate-300 text-indigo-600 accent-indigo-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed"
+              />
+              <span>
+                {isExecutionCandidate
+                  ? selected
+                    ? "Selected for execution"
+                    : "Select for execution"
+                  : "Not selectable for execution"}
+              </span>
+            </label>
+          ) : null}
         </div>
       </CardHeader>
 
